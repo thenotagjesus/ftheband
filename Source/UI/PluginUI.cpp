@@ -3,6 +3,7 @@
 #include "UI/PluginUI.h"
 
 namespace sj {
+static juce::String insertLabel (int i) { return i == 0 ? juce::String ("Input") : "Insert " + juce::String (i + 1); }
 juce::File PluginLibrary::dir()
 { return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("Ftheband"); }
 
@@ -31,7 +32,7 @@ void PluginLibrary::showScanner()
     // user-added folders in scanner.settings.
     auto* list = new juce::PluginListComponent (chain.formatManager, chain.knownPlugins,
                                                 dir().getChildFile ("scan-crash.tmp"), props.get(), false);
-    list->setSize (640, 480);
+    list->setSize (920, 640);
     juce::DialogWindow::LaunchOptions o;
     o.content.setOwned (list); o.dialogTitle = "Plug-ins (use Options... to scan / add folders)";
     o.dialogBackgroundColour = juce::Colour (0xff22252b); o.useNativeTitleBar = true; o.resizable = true;
@@ -43,7 +44,7 @@ struct PluginSlotsPanel::EditorWindow : juce::DocumentWindow {
     EditorWindow (const juce::String& title, juce::AudioProcessorEditor* ed, std::function<void()> onClose)
         : DocumentWindow (title, juce::Colours::darkgrey, closeButton), closed (std::move (onClose)) {
         setUsingNativeTitleBar (true); setContentOwned (ed, true);
-        setResizable (ed->isResizable(), false); centreWithSize (getWidth(), getHeight()); setVisible (true);
+        setResizable (true, false); setResizeLimits (320, 200, 2400, 1600); centreWithSize (juce::jmax (getWidth(), 480), juce::jmax (getHeight(), 320)); setVisible (true);
     }
     ~EditorWindow() override { clearContentComponent(); }  // editor must die before the plugin instance
     void closeButtonPressed() override { if (closed) juce::MessageManager::callAsync (closed); }
@@ -54,7 +55,7 @@ PluginSlotsPanel::PluginSlotsPanel (PluginChain& c) : chain (c)
 {
     chain.onSlotWillChange = [this] (int s) { closeEditor (s); };
     for (int i = 0; i < PluginChain::NumSlots; ++i) {
-        auto* l = labels.add (new juce::Label ({}, "Insert " + juce::String (i + 1)));
+        auto* l = labels.add (new juce::Label ({}, insertLabel (i)));
         auto* n = nameButtons.add (new juce::TextButton());
         auto* e = editButtons.add (new juce::TextButton ("Edit"));
         auto* b = bypassButtons.add (new juce::ToggleButton ("Bypass"));
@@ -72,6 +73,14 @@ PluginSlotsPanel::~PluginSlotsPanel()
     for (int i = 0; i < PluginChain::NumSlots; ++i) closeEditor (i);
 }
 
+void PluginSlotsPanel::setTargetNames (const juce::StringArray& names)
+{
+    targetNames = names;
+    for (int i = 0; i < PluginChain::NumSlots; ++i) {
+        labels[i]->setText (insertLabel (i), juce::dontSendNotification);
+        labels[i]->setTooltip (i < names.size() ? names[i] : juce::String ("(no chair)"));
+    }
+}
 void PluginSlotsPanel::refresh()
 {
     for (int i = 0; i < PluginChain::NumSlots; ++i) {
@@ -88,7 +97,7 @@ void PluginSlotsPanel::openEditor (int s)
     if (editors[(size_t) s]) { editors[(size_t) s]->toFront (true); return; }
     auto* ed = p->createEditorIfNeeded();
     if (ed == nullptr) ed = new juce::GenericAudioProcessorEditor (*p);
-    editors[(size_t) s] = std::make_unique<EditorWindow> ("Insert " + juce::String (s + 1) + ": " + p->getName(), ed,
+    editors[(size_t) s] = std::make_unique<EditorWindow> (insertLabel (s) + ": " + p->getName(), ed,
                                                           [this, s] { closeEditor (s); });
 }
 
@@ -100,14 +109,15 @@ void PluginSlotsPanel::showSlotMenu (int s)
     juce::PopupMenu m, plugins;
     juce::KnownPluginList::addToMenu (plugins, types, juce::KnownPluginList::sortByManufacturer,
                                       chain.getInstance (s) ? chain.getInstance (s)->getPluginDescription().createIdentifierString() : juce::String());
-    enum { idRemove = 1000000, idEdit };
-    if (types.isEmpty()) m.addItem (-1, "(no plug-ins scanned - click Plug-ins...)", false);
+    enum { idRemove = 1000000, idEdit, idScan };
+    if (types.isEmpty()) m.addItem (idScan, "Scan for VST3 plug-ins...");
     else m.addSubMenu ("Load plug-in", plugins);
     m.addItem (idEdit, "Show editor", chain.getInstance (s) != nullptr);
     m.addItem (idRemove, "Remove", chain.getInstance (s) != nullptr);
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (nameButtons[s]),
         [this, s, types] (int r) {
-            if (r == idRemove) chain.unload (s);
+            if (r == idScan) { if (onScanRequested) onScanRequested(); return; }
+            else if (r == idRemove) chain.unload (s);
             else if (r == idEdit) { openEditor (s); return; }
             else if (r > 0) {
                 const int idx = juce::KnownPluginList::getIndexChosenByMenu (types, r);
@@ -127,7 +137,7 @@ void PluginSlotsPanel::resized()
     const int h = juce::jmin (28, r.getHeight() / PluginChain::NumSlots);
     for (int i = 0; i < PluginChain::NumSlots; ++i) {
         auto row = r.removeFromTop (h).reduced (0, 2);
-        labels[i]->setBounds (row.removeFromLeft (64));
+        labels[i]->setBounds (row.removeFromLeft (190));
         bypassButtons[i]->setBounds (row.removeFromRight (80));
         editButtons[i]->setBounds (row.removeFromRight (50)); row.removeFromRight (4);
         nameButtons[i]->setBounds (row);

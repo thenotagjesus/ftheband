@@ -86,6 +86,7 @@ private:
     sj::AudioEngine engine;
     sj::PluginLibrary pluginLibrary { engine.plugins };
     std::unique_ptr<juce::XmlElement> savedSession;
+    std::vector<int> pluginSlotMap;   // saved insert slot -> current slot after chair migration (-1 = removed chair)
     juce::String donateUrl;
     int focusTick = 0;
     juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };

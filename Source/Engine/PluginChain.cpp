@@ -10,7 +10,7 @@ PluginChain::PluginChain()
     formatManager.addDefaultFormats();  // VST3 always; VST (2.x, which also loads VST1) when JUCE_PLUGINHOST_VST=1
     scratch.setSize (maxPluginChannels, 512);
     midi.ensureSize (256);
-    dry.assign ((size_t) DryLen, 0.0f);
+    for (auto& d : dry) d.assign ((size_t) DryLen, 0.0f);
 }
 PluginChain::~PluginChain() { for (int i = 0; i < NumSlots; ++i) unload (i); }
 
@@ -59,10 +59,9 @@ void PluginChain::unload (int s)
 }
 
 int PluginChain::getTotalLatencySamples() const
-{
-    int total = 0;
-    for (auto& s : slots) if (s.instance && ! s.bypassed.load()) total += s.instance->getLatencySamples();
-    return total;
+{   // guitar insert latency (stem compensation reference); chair latencies per-slot in UI
+    auto& s = slots[0];
+    return (s.instance && ! s.bypassed.load()) ? s.instance->getLatencySamples() : 0;
 }
 
 void PluginChain::prepare (double sr, int bs)
@@ -82,41 +81,37 @@ void PluginChain::release()
     prepared = false;
 }
 
-void PluginChain::process (float* mono, int n)
+void PluginChain::process (float* mono, int n) { processSlot (0, mono, n); }
+void PluginChain::processSlot (int slot, float* mono, int n)
 {
-    // keep a dry history (for the delay-matched pass-through)
-    for (int i = 0; i < n; ++i) dry[(size_t) ((dryPos + i) & (DryLen - 1))] = mono[i];
-    const int startPos = dryPos; dryPos = (dryPos + n) & (DryLen - 1);
-
+    if (slot < 0 || slot >= NumSlots) return;
+    auto& d = dry[(size_t) slot]; int& pos = dryPos[(size_t) slot];
+    for (int i = 0; i < n; ++i) d[(size_t) ((pos + i) & (DryLen - 1))] = mono[i];
+    const int startPos = pos; pos = (pos + n) & (DryLen - 1);
     const juce::SpinLock::ScopedTryLockType sl (lock);
     if (sl.isLocked() && prepared) {
-        int lat = 0; for (auto& s : slots) if (s.instance && ! s.bypassed.load()) lat += s.instance->getLatencySamples();
-        lastLatency = juce::jlimit (0, DryLen / 2, lat);
-        const int chunk = scratch.getNumSamples();   // any n: process in scratch-sized pieces, never skip
-        for (int pos = 0; pos < n; pos += chunk) runSlots (mono + pos, juce::jmin (chunk, n - pos));
+        auto& s = slots[(size_t) slot];
+        lastLatency[(size_t) slot] = juce::jlimit (0, DryLen / 2, (s.instance && ! s.bypassed.load()) ? s.instance->getLatencySamples() : 0);
+        const int chunk = scratch.getNumSamples();
+        for (int p = 0; p < n; p += chunk) runSlot (slot, mono + p, juce::jmin (chunk, n - p));
         return;
     }
-    // swap in progress: dry signal delayed by the latency the chain had, so timing does not jump
-    for (int i = 0; i < n; ++i) mono[i] = dry[(size_t) ((startPos + i - lastLatency) & (DryLen - 1))];
+    for (int i = 0; i < n; ++i) mono[i] = d[(size_t) ((startPos + i - lastLatency[(size_t) slot]) & (DryLen - 1))];
 }
-
-void PluginChain::runSlots (float* mono, int n)
+void PluginChain::runSlot (int slot, float* mono, int n)
 {
-    for (auto& s : slots) {
-        auto* p = s.instance.get();
-        if (p == nullptr || s.bypassed.load()) continue;
-        const int nIn = p->getTotalNumInputChannels(), nOut = p->getTotalNumOutputChannels();
-        const int nCh = juce::jmax (nIn, nOut, 1);
-        for (int c = 0; c < nCh; ++c)
-            if (c < juce::jmax (nIn, 1)) scratch.copyFrom (c, 0, mono, n); else scratch.clear (c, 0, n);
-        juce::AudioBuffer<float> view (scratch.getArrayOfWritePointers(), nCh, n);
-        midi.clear();
-        p->processBlock (view, midi);
-        if (nOut <= 0) continue;
-        juce::FloatVectorOperations::copy (mono, view.getReadPointer (0), n);
-        for (int c = 1; c < nOut; ++c) juce::FloatVectorOperations::add (mono, view.getReadPointer (c), n);
-        if (nOut > 1) juce::FloatVectorOperations::multiply (mono, 1.0f / (float) nOut, n);
-    }
+    auto& s = slots[(size_t) slot]; auto* p = s.instance.get();
+    if (p == nullptr || s.bypassed.load()) return;
+    const int nIn = p->getTotalNumInputChannels(), nOut = p->getTotalNumOutputChannels();
+    const int nCh = juce::jmax (nIn, nOut, 1);
+    for (int c = 0; c < nCh; ++c)
+        if (c < juce::jmax (nIn, 1)) scratch.copyFrom (c, 0, mono, n); else scratch.clear (c, 0, n);
+    juce::AudioBuffer<float> view (scratch.getArrayOfWritePointers(), nCh, n);
+    midi.clear(); p->processBlock (view, midi);
+    if (nOut <= 0) return;
+    juce::FloatVectorOperations::copy (mono, view.getReadPointer (0), n);
+    for (int c = 1; c < nOut; ++c) juce::FloatVectorOperations::add (mono, view.getReadPointer (c), n);
+    if (nOut > 1) juce::FloatVectorOperations::multiply (mono, 1.0f / (float) nOut, n);
 }
 
 std::unique_ptr<juce::XmlElement> PluginChain::createStateXml() const
@@ -135,11 +130,12 @@ std::unique_ptr<juce::XmlElement> PluginChain::createStateXml() const
     return xml;
 }
 
-void PluginChain::restoreFromXml (const juce::XmlElement& xml, juce::StringArray& errors)
+void PluginChain::restoreFromXml (const juce::XmlElement& xml, juce::StringArray& errors, const std::vector<int>& slotMap)
 {
     for (auto* e : xml.getChildWithTagNameIterator ("Slot")) {
-        const int i = e->getIntAttribute ("index", -1);
-        if (i < 0 || i >= NumSlots) continue;
+        const int saved = e->getIntAttribute ("index", -1);
+        const int i = slotMap.empty() ? saved : (saved >= 0 && saved < (int) slotMap.size() ? slotMap[(size_t) saved] : -1);
+        if (i < 0 || i >= NumSlots) continue;   // insert belonged to a removed chair (Synth/DJ): dropped, never reassigned
         setBypassed (i, e->getBoolAttribute ("bypassed"));
         auto* descXml = e->getChildByName ("PLUGIN");
         juce::PluginDescription d;

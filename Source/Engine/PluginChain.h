@@ -4,14 +4,14 @@
 #include <JuceHeader.h>
 
 namespace sj {
-/** 4-slot insert chain hosted on the GuitarFX track (after the placeholder amp, before the GuitarFX stem tap).
+/** Insert chain hosted on the GuitarFX track (after the placeholder amp, before the GuitarFX stem tap).
     Slots are swapped on the message thread under a SpinLock; the audio thread only try-locks, so a load/unload
     never blocks audio: that block passes through dry, delayed by the chain's last reported latency so the
     signal never jumps in time during a swap. Mono track: fed to every plugin input channel,
     plugin output channels are averaged back to mono. */
 class PluginChain : private juce::AudioProcessorListener {
 public:
-    static constexpr int NumSlots = 4;
+    static constexpr int NumSlots = 5;   // Input + Insert 2..5 for the four chairs
     PluginChain();
     ~PluginChain() override;
 
@@ -35,14 +35,15 @@ public:
     int getTotalLatencySamples() const;
 
     std::unique_ptr<juce::XmlElement> createStateXml() const;
-    void restoreFromXml (const juce::XmlElement&, juce::StringArray& errors);
+    void restoreFromXml (const juce::XmlElement&, juce::StringArray& errors, const std::vector<int>& slotMap = {});   // slotMap: saved slot -> current slot, -1 drops it (removed chairs)
 
     // ---- device lifecycle (called from AudioEngine's audioDeviceAboutToStart / audioDeviceStopped)
     void prepare (double sampleRate, int maxBlockSize);
     void release();
 
     // ---- audio thread
-    void process (float* mono, int numSamples);
+    void process (float* mono, int numSamples);   // legacy: slot 0 (guitar)
+    void processSlot (int slot, float* mono, int numSamples);
 
     /** Called (message thread) before a slot's instance is deleted, so the UI can close its editor window. */
     std::function<void (int)> onSlotWillChange;
@@ -53,8 +54,8 @@ private:
     juce::SpinLock lock;
     juce::AudioBuffer<float> scratch;
     static constexpr int DryLen = 1 << 16;          // power of two; > max plugin latency + block
-    std::vector<float> dry; int dryPos = 0; int lastLatency = 0;   // audio thread only
-    void runSlots (float* mono, int n);
+    std::array<std::vector<float>, NumSlots> dry; std::array<int, NumSlots> dryPos {}, lastLatency {};   // audio thread only
+    void runSlot (int slot, float* mono, int n);
     juce::MidiBuffer midi;
     double sampleRate = 48000; int blockSize = 512; bool prepared = false;
     void prepareInstance (juce::AudioPluginInstance&);

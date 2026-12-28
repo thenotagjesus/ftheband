@@ -26,14 +26,16 @@ public:
     ~PluginSlotsPanel() override;
     void resized() override;
     void refresh();
+    void setTargetNames (const juce::StringArray& names);
     void openEditor (int slot);
     void closeEditor (int slot);
     std::function<void()> onChainChanged;   // e.g. save session
+    std::function<void()> onScanRequested;  // empty slot menu -> open scanner
 private:
     void showSlotMenu (int slot);
     struct EditorWindow;
     PluginChain& chain;
-    juce::OwnedArray<juce::Label> labels;
+    juce::OwnedArray<juce::Label> labels; juce::StringArray targetNames;
     juce::OwnedArray<juce::TextButton> nameButtons, editButtons;
     juce::OwnedArray<juce::ToggleButton> bypassButtons;
     std::array<std::unique_ptr<EditorWindow>, PluginChain::NumSlots> editors;

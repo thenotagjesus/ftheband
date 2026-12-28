@@ -10,7 +10,6 @@
 #include "Recording/StemRecorder.h"
 #include "Engine/PluginChain.h"
 #include "Engine/StemDelay.h"
-#include "Engine/MetalDrive.h"
 
 namespace sj {
 
@@ -46,7 +45,7 @@ struct EngineStatus {
 };
 
 /** Audio callback + analysis thread.
-    Audio thread (never locks or allocates): mono input ch 0 -> GuitarDI bus; placeholder drive + 4 VST inserts -> GuitarFX;
+    Audio thread (never locks or allocates): mono input ch 0 -> GuitarDI bus; Input VST insert -> GuitarFX;
     the Band renders one bus per chair from the latest FollowerState; stereo mix out; every bus goes to the stem recorder.
     Blocks are processed in MaxChunk pieces, so any device buffer size works (nothing is dropped).
     Analysis thread: polls a lock-free FIFO (no signalling from the audio thread), runs ChordTracker and publishes
@@ -69,9 +68,31 @@ public:
     std::atomic<int> style { 0 };
     std::atomic<float> fallbackBpm { 100 };          // band tempo until a count-in locks
     std::atomic<bool> monitorGuitar { true };
-    std::atomic<bool> placeholderDrive { false };   // metal drive (MetalDrive.h) ahead of the inserts: OFF by default (clean DI until the player asks for it). Name kept for saved settings.
-    MetalDrive drive;                               // gain/tone/level atomics live in here
     std::atomic<float> guitarGain { 1.0f }, masterGain { 0.8f };
+    /** Whole-band level vs the monitored guitar. Default 2.5 (+8 dB): the bundled samples sit well below
+        0 dBFS (drum-zone median peak ~0.15) and chair+master sliders alone topped out too quiet. */
+    std::atomic<float> bandGain { 2.5f };
+    /** Input/band monitor mix: -1 = input forward, 0 = equal, +1 = band forward (+-6 dB each side, stems unchanged). */
+    std::atomic<float> inputBandMix { 0.0f };
+    /** Auto-level (off by default): a slow gain rider that eases the whole band toward the guitar's loudness
+        (RMS envelopes, ~1.5 s time constant, trim bounded 0.3x..3x, frozen while either side is silent).
+        Band level + Mix still set the centre it rides around; stems get the same trim as the monitor. */
+    std::atomic<bool> autoLevel { false };
+    std::atomic<float> humanize { 1.0f }, swingScale { 1.0f }, laybackMs { 0.0f };   // band human-timing controls
+    /** Named drummer (message thread; persisted as session "drummer"). setDrummer(applyDefaults=true)
+        is the UI pick: kit + personality + style/humanize/swing/layback defaults. applyDefaults=false
+        is session load: kit + personality only, saved style/sliders win. */
+    juce::String drummerId { "vintage" };
+    std::atomic<float> ghostDensity { 0.5f }, fillFrequency { 0.5f }, velocityCurve { 1.0f }, rideAmount { 0.35f };
+    std::atomic<int> tomHigh { 48 }, tomMid { 45 }, tomLow { 41 };
+    void setDrummer (const juce::String& id, bool applyDefaults) {
+        const auto& p = drummerById (id); drummerId = p.id;
+        ghostDensity = p.ghostDensity; fillFrequency = p.fillFrequency; velocityCurve = p.velocityCurve; rideAmount = p.rideAmount;
+        tomHigh = p.tomHigh; tomMid = p.tomMid; tomLow = p.tomLow;
+        if (applyDefaults) { style = p.style; humanize = p.humanize; swingScale = p.swing; laybackMs = p.laybackMs; }
+        setChairs (getChairs());   // rebuild drum/percussion chairs on the new kit
+    }
+    std::atomic<float> autoLevelTrim { 1.0f };   // current rider trim, for the UI readout
     std::atomic<int> instrument { (int) InputInstrument::BassVI }, tuning { (int) Tuning::Standard };
     std::atomic<float> customCents { 0 };
 
@@ -111,6 +132,17 @@ public:
     std::atomic<int> startMode { 0 };          // 0 start when I play (armed), 1 start on button
     std::atomic<bool> countInClick { true };   // button mode: 1-bar click count-in
     /** Message thread: start/stop the BAND (session keeps listening). Stop is musical (next downbeat, final hit, ring-out). */
+    // ---- Import MIDI Arrangement (message-thread settings; Band owns the RT player)
+    std::shared_ptr<const MidiSong> midiSong;
+    MidiConfig midiSettings;   // song pointer + track/mode settings; submitMidiSettings() copies it to the audio thread
+    juce::String midiError;
+    bool loadMidiFile (const juce::File& f);
+    void submitMidiSettings();
+    void midiPlay() { band.midiPlay (midiSettings.countIn); if (midiSettings.mode != MidiMode::Exact) bandStartReq = true; }
+    void midiPause() { band.midiPause(); }
+    void midiStop() { band.midiStop(); }
+    void midiSeek (double sec) { band.midiSeek (sec); }
+    Band& bandRef() { return band; }
     void bandStart() { bandStartReq = true; }
     void bandStop()  { band.requestStop(); }
     std::atomic<bool> bandStartReq { false };   // bars of player silence the band grooves through before its 2-bar fade-out (1..16)
@@ -147,13 +179,14 @@ public:
     std::atomic<float>   cbMaxLoad { 0 };   // worst duration / budget since last takeCbMax()
     int  takeCbMaxUs() { return cbMaxUs.exchange (0); }
     int64_t glitches() const { return cbLate.load() + cbGaps.load() + nanEvents.load(); }
-    int64_t lastCbTicks = 0; bool nanResetPending = false; float limG = 1.0f;    // samples the analysis FIFO had no room for
+    int64_t lastCbTicks = 0; bool nanResetPending = false; float limG = 1.0f;
+    float autoGtrEnv = 0, autoBandEnv = 0, autoTrim = 1.0f;   // auto-level rider state (audio thread)    // samples the analysis FIFO had no room for
     /** UI thread only. */
     const EngineStatus& status() { uiStatus.consume(); return uiStatus.front(); }
 
     juce::StringArray stemNames() const;
     StemRecorder recorder;
-    PluginChain plugins;    // 4 inserts on GuitarFX
+    PluginChain plugins;    // Input + Insert 2..5 = the four chairs
     double getSampleRate() const { return sampleRate.load(); }
     int getDeviceBlockSize() const { return blockSize.load(); }
 
@@ -178,9 +211,9 @@ private:
     juce::AudioBuffer<float> buses;     // 0 DI, 1 FX, 2.. chairs, MicBus mic; MaxChunk samples, pre-sized
     std::array<StemDelay, NumBuses> stemDelay; juce::AudioBuffer<float> recTap;   // delay-compensated recorder tap
     std::atomic<int> outLatSmp { 0 }, guitarInSmp { 0 }, micInSmp { 0 }, followerRt { 0 };
-    FollowerState follower; uint32_t seenLock = 0, seenSession = 0;
+    FollowerState follower; uint32_t seenLock = 0, seenSession = 0; bool prevMidiPlaying = false;
     int64_t sessionClock = 0;           // samples since the current session started (== band clock)
-    std::atomic<uint32_t> sessionRequest { 0 }; uint32_t sessionApplied = 0; bool driveWasOn = false;
+    std::atomic<uint32_t> sessionRequest { 0 }; uint32_t sessionApplied = 0; 
 
     // audio -> analysis (lock-free; the analysis thread polls, the audio thread never signals)
     juce::AbstractFifo fifo { 1 << 17 };

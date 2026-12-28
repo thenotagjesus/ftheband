@@ -4,7 +4,6 @@
 #include "Analysis/ChordTracker.h"
 #include "Analysis/Loudness.h"
 #include "Engine/Band.h"
-#include "Engine/MetalDrive.h"
 #include "UI/ChordDisplay.h"
 #include "Test/GuitarSynth.h"
 #include <cstdio>
@@ -107,18 +106,25 @@ TrackResult track (const std::vector<float>& x, int block = 256, bool countInGat
 }
 
 // ---------------------------------------------------------------------------------------------- band jam
-struct JamOptions { int style = 0; double bpm = 100; int64_t beatPhase = -1; bool downbeat = true; bool halfBar = false; float guitarGain = 1.0f; std::vector<ChairType> chairs { ChairType::Drums, ChairType::Bass, ChairType::Keys }; InputInstrument instrument = gInstrument; bool strangle = gStrangle; bool muteBassChair = gMuteBassChair; bool bassGiveWay = gBassGiveWay; };
+struct JamOptions { int style = 0; juce::String drummer;   // named drummer id (empty = style default)
+    double bpm = 100; int64_t beatPhase = -1; bool downbeat = true; bool halfBar = false; float guitarGain = 1.0f; std::vector<ChairType> chairs { ChairType::Drums, ChairType::Bass, ChairType::Keys }; InputInstrument instrument = gInstrument; bool strangle = gStrangle; bool muteBassChair = gMuteBassChair; bool bassGiveWay = gBassGiveWay; };
 struct JamResult { std::vector<float> L, R; std::vector<std::vector<float>> stems; std::vector<Band::LogEntry> log; std::vector<juce::String> names; TrackResult tr; double lufs = 0, peakDb = 0, gain = 1; };
 
 SampleLibrary& library() { static SampleLibrary lib; static bool done = false; if (! done) { done = true; lib.load(); } return lib; }
 
 JamResult jam (const std::vector<float>& gtr, const JamOptions& o) {
     JamResult j; Band band; band.prepare (SR); band.style = o.style; band.bpm = o.bpm; band.halfBarQuantize = o.halfBar; band.log = &j.log;
+    const auto& preset = drummerById (o.drummer.isNotEmpty() ? o.drummer
+        : o.style == 1 ? "funk" : o.style == 2 ? "blues" : o.style == 3 ? "ballad" : o.style == 4 ? "metal" : "vintage");
+    band.humanize = preset.humanize; band.swingScale = preset.swing; band.laybackMs = preset.laybackMs;
+    band.ghostDensity = preset.ghostDensity; band.fillFrequency = preset.fillFrequency;
+    band.velocityCurve = preset.velocityCurve; band.rideAmount = preset.rideAmount;
+    band.tomHigh = preset.tomHigh; band.tomMid = preset.tomMid; band.tomLow = preset.tomLow;
     band.startMode = gStartMode; band.countInClick = gCountInClick; band.playerIsBass = o.bassGiveWay; band.muteBassForBassPlayer = o.muteBassChair;
     auto cfg = std::make_unique<BandConfig>();
     auto names = chairTypeNames();
-    for (auto t : o.chairs) { auto c = std::make_unique<Chair>(); c->type = t; c->name = names[(int) t]; c->inst = makeInstrument (t, &library());
-        c->gain = t == ChairType::Drums ? 0.9f : t == ChairType::Bass ? 0.95f : t == ChairType::Percussion ? 0.5f : t == ChairType::Pad ? 0.35f : 0.6f; cfg->chairs.push_back (std::move (c)); }
+    for (auto t : o.chairs) { auto c = std::make_unique<Chair>(); c->type = t; c->name = names[(int) t]; c->inst = makeInstrument (t, &library(), preset.kit);
+        c->gain = t == ChairType::Drums ? 0.9f : t == ChairType::Bass ? 0.95f : t == ChairType::Percussion ? 0.5f : 0.6f; cfg->chairs.push_back (std::move (c)); }
     const int nc = (int) cfg->chairs.size();
     band.setConfigNow (std::move (cfg));
     if (o.beatPhase >= 0) band.alignBeatTo (o.beatPhase, o.downbeat);
@@ -473,7 +479,7 @@ std::vector<ChairType> parseChairs (const juce::String& s) {
     std::vector<ChairType> v; auto names = juce::StringArray::fromTokens (s, ",", "");
     for (auto& n : names) { const auto t = n.trim().toLowerCase();
         if (t == "drums") v.push_back (ChairType::Drums); else if (t == "bass") v.push_back (ChairType::Bass); else if (t == "keys") v.push_back (ChairType::Keys);
-        else if (t == "organ") v.push_back (ChairType::Organ); else if (t == "guitar") v.push_back (ChairType::RhythmGuitar); else if (t == "pad") v.push_back (ChairType::Pad); else if (t == "perc") v.push_back (ChairType::Percussion); }
+        else if (t == "perc") v.push_back (ChairType::Percussion); }   // guitar/Synth/DJ chairs removed
     return v;
 }
 void mp3 (const juce::File& wav) {
@@ -638,46 +644,6 @@ int runDriftTest (const juce::StringArray& a, int i) {
     return 0;
 }
 
-// ---------------------------------------------------------------------------------------------- --drive-test
-/** Offline check of the Inserts-page metal drive: level, DC, cab roll-off and inharmonic (aliasing) energy, NaN guard. */
-int runDriveTest() {
-    const double sr = 48000; const int B = 256, N = 1 << 15; bool ok = true;
-    auto render = [&] (float gain, float tone, double freq, float amp, std::vector<float>& y) {
-        MetalDrive d; d.gain = gain; d.tone = tone; d.level = 0.5f; d.prepare (sr, B);
-        const int total = N + 8192; y.assign ((size_t) total, 0.0f);
-        for (int i = 0; i < total; ++i) y[(size_t) i] = amp * (float) std::sin (juce::MathConstants<double>::twoPi * freq * i / sr);
-        for (int p = 0; p < total; p += B) d.process (y.data() + p, juce::jmin (B, total - p));
-        y.erase (y.begin(), y.begin() + 8192);   // drop the settling part
-    };
-    juce::dsp::FFT fft (15); std::vector<float> w ((size_t) N * 2);
-    auto spectrum = [&] (const std::vector<float>& y) {
-        std::fill (w.begin(), w.end(), 0.0f);
-        for (int i = 0; i < N; ++i) w[(size_t) i] = y[(size_t) i] * (float) (0.5 - 0.5 * std::cos (juce::MathConstants<double>::twoPi * i / (N - 1)));
-        fft.performFrequencyOnlyForwardTransform (w.data()); };
-    for (float g : { 0.0f, 0.5f, 1.0f }) {
-        std::vector<float> y; render (g, 0.5f, 110.0, 0.3f, y);
-        double sum = 0, sq = 0; float pk = 0; bool nan = false;
-        for (float v : y) { sum += v; sq += (double) v * v; pk = juce::jmax (pk, std::abs (v)); nan |= ! std::isfinite (v); }
-        spectrum (y); double lo = 0, hi = 0; const double bin = sr / N;
-        for (int k = 1; k < N / 2; ++k) { const double e = (double) w[(size_t) k] * w[(size_t) k]; (k * bin > 9000 ? hi : lo) += e; }
-        const double rmsDb = 10 * std::log10 (sq / (double) y.size() + 1e-20), dc = sum / (double) y.size(), hiDb = 10 * std::log10 (hi / (lo + 1e-20) + 1e-20);
-        out ("drive gain " + juce::String (g, 1) + ": 110 Hz in -> out RMS " + juce::String (rmsDb, 1) + " dBFS, peak " + juce::String (pk, 3)
-             + ", DC " + juce::String (dc, 5) + ", energy above 9 kHz " + juce::String (hiDb, 1) + " dB re below" + (nan ? "  NaN!" : ""));
-        ok &= ! nan && pk < 2.0f && std::abs (dc) < 0.01 && hiDb < -30;
-    }
-    {   // aliasing: a 3.1 kHz tone at full gain; energy outside the harmonics of 3.1 kHz (below 20 kHz) relative to the harmonics
-        const double f = 3100.0; std::vector<float> y; render (1.0f, 1.0f, f, 0.5f, y); spectrum (y);
-        double harm = 0, inh = 0; const double bin = sr / N;
-        for (int k = 4; k < (int) (20000 / bin); ++k) { const double fk = k * bin, e = (double) w[(size_t) k] * w[(size_t) k];
-            const double h = std::round (fk / f); (h >= 1 && std::abs (fk - h * f) < 6 * bin ? harm : inh) += e; }
-        const double aDb = 10 * std::log10 (inh / (harm + 1e-20) + 1e-20);
-        out ("drive aliasing: 3.1 kHz at full gain/bright, inharmonic energy " + juce::String (aDb, 1) + " dB re harmonics (8x oversampled)");
-        ok &= aDb < -35;
-    }
-    out (ok ? "drive-test PASS" : "drive-test FAIL");
-    return ok ? 0 : 1;
-}
-
 // ---------------------------------------------------------------------------------------------- --chord-display-test
 /** The Jam page's displayed-chord smoothing (UI only) on scripted flicker at the UI's 30 Hz tick. */
 int runChordDisplayTest() {
@@ -702,6 +668,158 @@ int runChordDisplayTest() {
     return ok ? 0 : 1;
 }
 
+/** --drummer-test: every named drummer offline, 16 bars at 100 BPM, steady chord/intensity.
+    Prints kit zone notes + drum-note counts (ride 51, ghosts, toms, fills) + drum stem RMS; PASS/FAIL. */
+int runDrummerTest() {
+    auto& lib = library();
+    bool ok = lib.loaded > 0;
+    for (auto& kv : lib.drumKits) {
+        std::map<int,int> notes; for (auto& z : kv.second->zones) notes[z->root]++;
+        juce::String ns; for (auto& n : notes) ns << n.first << "x" << n.second << " ";
+        out ("kit-raw " + kv.first + " zones=" + juce::String ((int) kv.second->zones.size()) + " notes " + ns);
+    }
+    for (auto& p : drummerPresets()) {
+        const ZoneSet* kit = lib.drumKitFor (p.kit);
+        Band band; band.prepare (SR); band.style = p.style; band.bpm = 100; band.startMode = 1; band.countInClick = false;
+        band.humanize = p.humanize; band.swingScale = p.swing; band.laybackMs = p.laybackMs;
+        band.ghostDensity = p.ghostDensity; band.fillFrequency = p.fillFrequency;
+        band.velocityCurve = p.velocityCurve; band.rideAmount = p.rideAmount;
+        band.tomHigh = p.tomHigh; band.tomMid = p.tomMid; band.tomLow = p.tomLow;
+        std::vector<Band::LogEntry> log; band.log = &log;
+        auto cfg = std::make_unique<BandConfig>();
+        for (auto t : { ChairType::Drums, ChairType::Percussion, ChairType::Bass }) {
+            auto c = std::make_unique<Chair>(); c->type = t; c->inst = makeInstrument (t, &lib, p.kit); c->gain = 0.9f;
+            cfg->chairs.push_back (std::move (c));
+        }
+        band.setConfigNow (std::move (cfg)); band.requestStart();
+        const int total = (int) (SR * 60.0 / 100.0 * 4 * 16);   // 16 bars
+        std::vector<float> stem ((size_t) total, 0.0f), other ((size_t) total, 0.0f);
+        FollowerState fol; fol.chord = { 0, Maj, 0, 1.0f }; fol.keyTonic = 0; fol.intensity = 0.8f; fol.silent = false;
+        for (int pos = 0; pos < total; pos += 256) {
+            const int len = juce::jmin (256, total - pos);
+            fol.lastOnsetSample = pos; fol.lastActiveSample = pos;
+            float* outs[3] = { stem.data() + pos, other.data() + pos, other.data() + pos };
+            band.process (fol, outs, 3, len);
+        }
+        std::map<int,int> counts; int fills = 0, ghosts = 0;
+        for (auto& e : log) { if (e.kind == 2) ++fills;
+            if (e.kind == 3 && e.a / 1000 == 0) { counts[e.a % 1000]++; if ((e.a % 1000) == 38 && e.b < 45) ++ghosts; } }
+        double sq = 0; for (float s : stem) sq += (double) s * s;
+        const double rms = std::sqrt (sq / total);
+        juce::String cs; for (auto& n : counts) cs << n.first << ":" << n.second << " ";
+        const bool pass = kit != nullptr && ! kit->zones.empty() && counts[36] > 0 && counts[38] > 0 && rms > 0.001
+                          && kit->hasNote (39) && kit->hasNote (52) && kit->hasNote (55);
+        ok &= pass;
+        out (juce::String ("drummer ") + p.id + " kit=" + p.kit + " zones=" + juce::String (kit ? (int) kit->zones.size() : 0)
+             + " ride51=" + juce::String (counts[51]) + " ghosts=" + juce::String (ghosts) + " fills=" + juce::String (fills)
+             + " rms=" + juce::String (rms, 4) + " notes " + cs + (pass ? "PASS" : "FAIL"));
+    }
+    out (ok ? "drummer-test PASS" : "drummer-test FAIL");
+    return ok ? 0 : 1;
+}
+
+
+/** --midi-test <file.mid> [out.wav]: load arrangement, print tracks/mapping/tempo/chords,
+    render Exact Song through all chairs, per-chair RMS + note counts. PASS/FAIL. */
+int runMidiTest (const juce::StringArray& args, int at) {
+    if (args.size() <= at + 1) { out ("usage: --midi-test <file.mid> [out.wav]"); return 2; }
+    auto file = juce::File::getCurrentWorkingDirectory().getChildFile (args[at + 1]);
+    auto song = std::make_shared<MidiSong>(); juce::String err;
+    if (! loadMidiSong (file, *song, err)) { out ("midi-test FAIL load: " + err); return 1; }
+    out ("midi " + song->name + " format=" + juce::String (song->format) + " ppq=" + juce::String (song->ticksPerQuarter)
+         + " duration=" + juce::String (song->durationSec, 2) + "s events=" + juce::String ((int) song->events.size()));
+    for (auto& t : song->tempos) out ("  tempo tick=" + juce::String ((int) t.tick) + " bpm=" + juce::String (t.bpm, 1));
+    for (size_t i = 0; i < song->tracks.size(); ++i) { auto& t = song->tracks[i];
+        out ("  track " + juce::String ((int) i + 1) + " '" + t.name + "' ch=" + juce::String (t.channel)
+             + " prog=" + juce::String (t.program) + " notes=" + juce::String (t.noteCount)
+             + " -> " + (t.assignedChair >= 0 ? chairTypeNames()[t.assignedChair] : juce::String ("Off"))); }
+    juce::String chords; for (auto& c : song->chords) chords << c.chord.name() << " ";
+    out ("  chords/bar: " + chords);
+    auto& lib = library();
+    Band band; band.prepare (SR); band.bpm = 100; band.startMode = 1; band.countInClick = false;
+    std::vector<Band::LogEntry> log; band.log = &log;
+    auto cfg = std::make_unique<BandConfig>();
+    for (int t = 0; t < (int) ChairType::Num; ++t) { auto c = std::make_unique<Chair>(); c->type = (ChairType) t;
+        c->inst = makeInstrument ((ChairType) t, &lib, "vintage"); c->gain = 0.9f; cfg->chairs.push_back (std::move (c)); }
+    band.setConfigNow (std::move (cfg));
+    auto mc = std::make_unique<MidiConfig>(); mc->song = song; mc->mode = MidiMode::Exact; mc->countIn = false;
+    for (auto& t : song->tracks) { MidiTrackSettings ts; ts.chair = t.assignedChair; mc->tracks.push_back (ts); }
+    if (! band.submitMidiConfig (std::move (mc))) { out ("midi-test FAIL submit"); return 1; }
+    band.midiPlay (false);
+    const int total = (int) (SR * (song->durationSec + 1.0));
+    std::vector<std::vector<float>> stems ((size_t) ChairType::Num, std::vector<float> ((size_t) total, 0.0f));
+    FollowerState fol; fol.chord = { 0, Maj, 0, 1.0f }; fol.intensity = 0.8f; fol.silent = false;
+    for (int pos = 0; pos < total; pos += 256) {
+        const int len = juce::jmin (256, total - pos);
+        fol.lastOnsetSample = pos; fol.lastActiveSample = pos;
+        float* outs[MaxChairs]; for (int c = 0; c < MaxChairs; ++c) outs[c] = stems[(size_t) c].data() + pos;
+        band.process (fol, outs, MaxChairs, len);
+    }
+    std::map<int,int> counts; for (auto& e : log) if (e.kind == 3) counts[e.a / 1000]++;
+    bool ok = song->durationSec > 0.5 && ! song->tracks.empty();
+    int audibleChairs = 0;
+    for (int c = 0; c < MaxChairs; ++c) {
+        double sq = 0; for (float v : stems[(size_t) c]) sq += (double) v * v;
+        const double rms = std::sqrt (sq / juce::jmax (1, total));
+        if (rms > 0.0005) ++audibleChairs;
+        out ("  chair " + chairTypeNames()[c] + " notes=" + juce::String (counts[c]) + " rms=" + juce::String (rms, 5));
+    }
+    ok &= audibleChairs >= 3;
+    for (auto modeName : { "guided", "hybrid" }) {
+        FollowerState hostile; hostile.chord = { 6, Min, 6, 1.0f }; hostile.keyTonic = 6; hostile.keyMinor = true;
+        hostile.intensity = 1.0f; hostile.silent = true; hostile.countIn = true;
+        applyMidiAuthority (hostile, 0, Maj, 12345);
+        const bool auth = hostile.chord.root == 0 && hostile.keyTonic == 0 && ! hostile.keyMinor
+                          && hostile.intensity == 0.65f && ! hostile.silent && ! hostile.countIn
+                          && hostile.lastActiveSample == 12345;
+        ok &= auth; out (juce::String ("  midi-authority ") + modeName + (auth ? " PASS" : " FAIL"));
+    }
+    const bool gm = gmDrumFallback (39) == 39 && gmDrumFallback (52) == 52 && gmDrumFallback (55) == 55 && gmDrumFallback (57) == 57;
+    ok &= gm; out (juce::String ("  gm-clap-china-splash-crash2 ") + (gm ? "PASS" : "FAIL"));
+    if (args.size() > at + 2) {
+        std::vector<float> mix ((size_t) total, 0.0f);
+        for (auto& st : stems) for (int i = 0; i < total; ++i) mix[(size_t) i] += st[(size_t) i] * 0.5f;
+        std::vector<const float*> ch { mix.data() };
+        writeWav (juce::File::getCurrentWorkingDirectory().getChildFile (args[at + 2]), ch, (size_t) total);
+        out ("  wrote " + args[at + 2]);
+    }
+    out (ok ? "midi-test PASS" : "midi-test FAIL");
+    return ok ? 0 : 1;
+}
+
+
+/** --chair-test: four-chair lineup only (Drums/Bass/Keys/Percussion), all audible, MIDI removed-chair mapping. */
+int runChairTest() {
+    auto& lib = library();
+    bool ok = chairTypeNames().size() == MaxChairs && chairTypeNames()[0] == "Drums" && chairTypeNames()[1] == "Bass"
+              && chairTypeNames()[2] == "Keys/EP" && chairTypeNames()[3] == "Percussion"
+              && ! chairTypeNames().contains ("Synth") && ! chairTypeNames().contains ("DJ")
+              && ! chairTypeNames().contains ("Organ") && ! chairTypeNames().contains ("Pad/Strings");
+    out ("chairs " + chairTypeNames().joinIntoString (","));
+    Band band; band.prepare (SR); band.style = 0; band.bpm = 100; band.startMode = 1; band.countInClick = false;
+    auto cfg = std::make_unique<BandConfig>();
+    for (int t = 0; t < (int) ChairType::Num; ++t) { auto c = std::make_unique<Chair>(); c->type = (ChairType) t;
+        c->inst = makeInstrument ((ChairType) t, &lib, "rusty"); c->gain = 0.9f; cfg->chairs.push_back (std::move (c)); }
+    band.setConfigNow (std::move (cfg)); band.requestStart();
+    const int bars = 16, total = (int) (SR * 60.0 / 100.0 * 4 * bars);
+    std::vector<std::vector<float>> stems ((size_t) MaxChairs, std::vector<float> ((size_t) total, 0.0f));
+    FollowerState fol; fol.chord = { 9, Min, 9, 1.0f }; fol.keyTonic = 9; fol.keyMinor = true; fol.intensity = 0.65f; fol.silent = false;
+    for (int pos = 0; pos < total; pos += 256) { const int len = juce::jmin (256, total - pos);
+        fol.lastOnsetSample = pos; fol.lastActiveSample = pos;
+        float* outs[MaxChairs]; for (int c = 0; c < MaxChairs; ++c) outs[c] = stems[(size_t) c].data() + pos;
+        band.process (fol, outs, MaxChairs, len); }
+    for (int c = 0; c < MaxChairs; ++c) { double sq = 0; for (float v : stems[(size_t) c]) sq += (double) v * v;
+        const double rms = std::sqrt (sq / total); out ("  " + chairTypeNames()[c] + " rms=" + juce::String (rms, 5)); ok &= rms > 0.0005; }
+    auto mk = [] (const char* name, int prog) { MidiTrackInfo t; t.name = name; t.program = prog; t.noteCount = 10; t.channel = 1; return t; };
+    const bool mapOk = autoMapTrack (mk ("Organ", 19)) == -1 && autoMapTrack (mk ("Strings Pad", 48)) == -1
+                       && autoMapTrack (mk ("Synth Lead", 81)) == -1 && autoMapTrack (mk ("DJ Scratch", -1)) == -1
+                       && autoMapTrack (mk ("Lead Guitar", 29)) == -1 && autoMapTrack (mk ("Piano", 0)) == 2
+                       && autoMapTrack (mk ("Percussion", 112)) == 3 && autoMapTrack (mk ("Bass", 33)) == 1;
+    out (juce::String ("midi-automap ") + (mapOk ? "PASS" : "FAIL")); ok &= mapOk;
+    out (ok ? "chair-test PASS" : "chair-test FAIL");
+    return ok ? 0 : 1;
+}
+
 int runCli (const juce::StringArray& args) {
     for (int i = 0; i < args.size(); ++i) {
         if (args[i] == "--instrument" && args.size() > i + 1) gInstrument = inputInstrumentFromId (args[i + 1]);
@@ -722,8 +840,10 @@ int runCli (const juce::StringArray& args) {
         if (args[i] == "--render-demo") return runRenderDemo (args, i);
         if (args[i] == "--jam") return runJam (args, i);
         if (args[i] == "--drift-test") return runDriftTest (args, i);
-        if (args[i] == "--drive-test") return runDriveTest();
         if (args[i] == "--chord-display-test") return runChordDisplayTest();
+        if (args[i] == "--drummer-test") return runDrummerTest();
+        if (args[i] == "--midi-test") return runMidiTest (args, i);
+        if (args[i] == "--chair-test" || args[i] == "--chair-dj-test") return runChairTest();
     }
     return -1;
 }

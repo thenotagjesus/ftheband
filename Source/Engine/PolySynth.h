@@ -4,21 +4,21 @@
 #include "Engine/Sampler.h"
 
 namespace sj {
-/** Small RT-safe polyphonic synth for chairs without a sample set:
-    Organ (drawbar additive 16'/8'/5 1/3'/4' with key click + slow leslie-ish AM),
-    Pad (3 detuned saws -> one-pole LP, slow attack/release),
-    Pluck (Karplus-Strong rhythm guitar with loss filter; fixed buffers, no allocation). */
+/** Small RT-safe polyphonic fallback for chairs without a sample set: Organ (keys) and Pluck (bass/drums). */
 class PolySynth : public Instrument {
 public:
-    enum Mode { Organ, Pad, Pluck };
+    enum Mode { Organ, Pluck };
     explicit PolySynth (Mode m) : mode (m) {}
     void prepare (double s) override { sr = s; for (auto& v : voices) v.active = false; }
+    float pitchBendSemis = 0, midiGain = 1.0f;
+    void setPitchBend (float semis) override { pitchBendSemis = semis; }
+    void setGain (float g) override { midiGain = juce::jlimit (0.0f, 2.0f, g); }
     void noteOn (int note, int vel, int) override {
         Voice* v = nullptr;
         for (auto& c : voices) if (! c.active) { v = &c; break; }
         if (! v) { v = &voices[0]; for (auto& c : voices) if (c.age > v->age) v = &c; }
         *v = Voice(); v->active = true; v->note = note; v->vel = (float) vel / 127.0f;
-        v->f = 440.0 * std::pow (2.0, (note - 69) / 12.0);
+        v->f = 440.0 * std::pow (2.0, (note - 69) / 12.0); v->note = note;
         for (int i = 0; i < 3; ++i) v->ph[i] = 0.31 * i;
         if (mode == Pluck) {
             v->L = juce::jlimit (8, (int) ksMax - 2, (int) (sr / v->f));
@@ -30,8 +30,8 @@ public:
     void allNotesOff (float) override { for (auto& v : voices) v.rel = true; }
     void render (float* out, int n) override {
         const double tw = juce::MathConstants<double>::twoPi;
-        const float atk = mode == Pad ? (float) (1.0 / (0.6 * sr)) : (float) (1.0 / (0.004 * sr));
-        const float rel = mode == Pad ? (float) (1.0 / (0.9 * sr)) : mode == Organ ? (float) (1.0 / (0.03 * sr)) : (float) (1.0 / (0.08 * sr));
+        const float atk = (float) (1.0 / (0.004 * sr));
+        const float rel = mode == Organ ? (float) (1.0 / (0.03 * sr)) : (float) (1.0 / (0.08 * sr));
         for (auto& v : voices) {
             if (! v.active) continue;
             for (int i = 0; i < n; ++i) {
@@ -39,20 +39,17 @@ public:
                 else if (v.env < 1) v.env = juce::jmin (1.0f, v.env + atk);
                 float s = 0;
                 if (mode == Organ) {
-                    const double p = v.ph[0]; v.ph[0] += v.f / sr; if (v.ph[0] > 1) v.ph[0] -= 1;
+                    const double p = v.ph[0]; v.ph[0] += v.f * std::pow (2.0, pitchBendSemis / 12.0) / sr; if (v.ph[0] > 1) v.ph[0] -= 1;
                     s = (float) (0.5 * std::sin (tw * p * 0.5) + 0.8 * std::sin (tw * p) + 0.4 * std::sin (tw * p * 1.5) + 0.35 * std::sin (tw * p * 2) + 0.12 * std::sin (tw * p * 4));
                     lfo += 6.0 / sr / (double) voices.size(); s *= 0.85f + 0.15f * (float) std::sin (tw * lfo);
                     if (v.age < 96) s += 0.3f * (float) ((v.age * 7919) % 97 - 48) / 48.0f * (1.0f - (float) v.age / 96.0f);   // key click
-                    s *= 0.22f;
-                } else if (mode == Pad) {
-                    for (int k = 0; k < 3; ++k) { const double det = 1.0 + (k - 1) * 0.004; v.ph[k] += v.f * det / sr; if (v.ph[k] > 1) v.ph[k] -= 1; s += (float) (2 * v.ph[k] - 1); }
-                    v.lp += 0.06f * (s - v.lp); s = v.lp * 0.18f;
+                    s *= 0.30f;
                 } else {
                     const int r = v.idx, r1 = (v.idx + 1) % v.L;
                     const float y = 0.996f * 0.5f * (v.ks[(size_t) r] + v.ks[(size_t) r1]);
                     s = v.ks[(size_t) r]; v.ks[(size_t) r] = y; v.idx = r1; s *= 0.5f;
                 }
-                out[i] += s * v.env * (0.35f + 0.65f * v.vel);
+                out[i] += s * v.env * (0.35f + 0.65f * v.vel) * midiGain;
                 ++v.age;
             }
         }

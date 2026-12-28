@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 FtheBand contributors
 #pragma once
+#include <set>
 #include <JuceHeader.h>
 #include <random>
 
@@ -16,17 +17,24 @@ struct Instrument {
     virtual void noteOff (int note) = 0;
     virtual void allNotesOff (float seconds) = 0;
     virtual void render (float* out, int n) = 0;
+    // MIDI arrangement controls (default: unsupported instruments ignore them)
+    virtual void setPitchBend (float /*semitones*/) {}
+    virtual void setGain (float /*gain*/) {}
 };
 
-struct SampleZone { juce::AudioBuffer<float> data; int root = 60, vel = 64; bool keytrack = true; double sr = 44100; int group = 0; };
+struct SampleZone { juce::AudioBuffer<float> data; int root = 60, vel = 64; bool keytrack = true; double sr = 44100; int group = 0; juce::String name; };
 /** Immutable set of zones shared by any number of Sampler instances (owned by SampleLibrary). */
 struct ZoneSet {
-    std::vector<std::unique_ptr<SampleZone>> zones; int numGroups = 0;
+    // Shared zones: one loaded sample can belong to several sets (its own kit, a composite kit with
+    // fallback articulations, the percussion set) without duplicating audio buffers.
+    std::vector<std::shared_ptr<SampleZone>> zones; int numGroups = 0;
+    std::map<const SampleZone*, int> groupOf;   // per-set RR group (a shared zone groups differently per set)
     void finalise() {   // assign round-robin groups: zones with identical (root, vel)
-        std::map<std::pair<int,int>, int> g;
-        for (auto& z : zones) { auto k = std::make_pair (z->root, z->vel); if (! g.count (k)) g[k] = (int) g.size(); z->group = g[k]; }
+        std::map<std::pair<int,int>, int> g; groupOf.clear();
+        for (auto& z : zones) { auto k = std::make_pair (z->root, z->vel); if (! g.count (k)) g[k] = (int) g.size(); z->group = g[k]; groupOf[z.get()] = g[k]; }
         numGroups = (int) g.size();
     }
+    bool hasNote (int note) const { for (auto& z : zones) if (z->root == note) return true; return false; }
 };
 
 class Sampler : public Instrument {
@@ -38,6 +46,9 @@ public:
     void prepare (double sampleRate) override { sr = sampleRate; for (auto& v : voices) v.active = false; }
     float releaseSeconds = 0.08f;
     float gainTrim = 1.0f;
+    float pitchBendSemis = 0, midiGain = 1.0f;
+    void setPitchBend (float semis) override { pitchBendSemis = semis; }
+    void setGain (float g) override { midiGain = juce::jlimit (0.0f, 2.0f, g); }
     std::function<int (int)> chokeGroup;   // note -> group (0 = none); new note kills same-group voices
 
     void noteOn (int note, int velocity, int offset) override {
@@ -68,8 +79,8 @@ public:
                 float s = d[p] + fr * (d[p + 1] - d[p]);
                 // 1.5 ms fade-in removes any DC step at sample start
                 const float fade = v.pos < 72 ? (float) v.pos / 72.0f : 1.0f;
-                out[i] += s * v.gain * v.env * fade;
-                v.pos += v.inc;
+                out[i] += s * v.gain * v.env * fade * midiGain;
+                v.pos += v.inc * std::pow (2.0, pitchBendSemis / 12.0);
                 if (v.releasing) { v.env -= v.relStep; if (v.env <= 0) { v.active = false; break; } }
             }
             v.age += n;
@@ -95,12 +106,14 @@ private:
             if (sc < best - 0.01f) { best = sc; first = z.get(); }
         }
         if (first == nullptr) return nullptr;
-        int count = 0; for (auto& z : zoneSet->zones) if (z->group == first->group) ++count;
-        int idx = rr[(size_t) first->group]++ % count;
-        for (auto& z : zoneSet->zones) if (z->group == first->group && idx-- == 0) return z.get();
+        auto git = zoneSet->groupOf.find (first); const int grp = git != zoneSet->groupOf.end() ? git->second : first->group;
+        int count = 0; for (auto& z : zoneSet->zones) { auto it = zoneSet->groupOf.find (z.get()); if ((it != zoneSet->groupOf.end() ? it->second : z->group) == grp) ++count; }
+        int idx = rr[(size_t) grp]++ % count;
+        for (auto& z : zoneSet->zones) { auto it = zoneSet->groupOf.find (z.get()); if ((it != zoneSet->groupOf.end() ? it->second : z->group) == grp && idx-- == 0) return z.get(); }
         return first;
     }
 };
+
 
 /** Loads the sounds in three layers, each on its own so a missing or broken layer never costs the others:
       1. the bundled base set: <samples>/samples.map (dest|note|vel|keytrack[|set]);
@@ -113,7 +126,22 @@ private:
     load() does file I/O only (no shared state): safe to run on a background thread, then hand the finished
     library to AudioEngine::installLibrary() on the message thread. */
 struct SampleLibrary {
-    ZoneSet drums, bass, keys; juce::File folder; int loaded = 0, loadedUser = 0, loadedBase = 0, loadedBundledPacks = 0;
+    ZoneSet drums, bass, keys; juce::File folder;
+    /** Named drum kits, split by source pack (no more hybrid kit alternating hits between packs):
+        drumKits = raw zones per source ("vintage" = bundled Gogodze base, "rusty" = Big Rusty pack,
+        "percussion" = VCSL hand percussion, any other drum pack under its pack id);
+        kitSets = playable composite per kit id: the kit's own zones plus ONLY the articulations it
+        lacks, borrowed from the other main kit (Vintage borrows Big Rusty's ride 51; Rusty borrows
+        Vintage pedal-hat/toms 44/41/45/48). percussionSet = VCSL + Vintage side-stick/pedal/low-tom. */
+    std::map<juce::String, std::unique_ptr<ZoneSet>> drumKits, kitSets;
+    ZoneSet percussionSet;
+    const ZoneSet* drumKitFor (const juce::String& kitId) const {
+        auto it = kitSets.find (kitId); if (it != kitSets.end() && ! it->second->zones.empty()) return it->second.get();
+        auto raw = drumKits.find (kitId); if (raw != drumKits.end() && ! raw->second->zones.empty()) return raw->second.get();
+        return drums.zones.empty() ? nullptr : &drums;
+    }
+    const ZoneSet* percussionZones() const { return percussionSet.zones.empty() ? (drums.zones.empty() ? nullptr : &drums) : &percussionSet; }
+    juce::StringArray drumKitIds() const { juce::StringArray ids; for (auto& kv : kitSets) if (! kv.second->zones.empty()) ids.add (kv.first); return ids; } int loaded = 0, loadedUser = 0, loadedBase = 0, loadedBundledPacks = 0;
     juce::StringArray bundledPackIds;
     /** Per-user download root: <userApplicationData>/Ftheband/samples (one sub-folder per pack). */
     static juce::File userSamplesDir() {
@@ -158,7 +186,7 @@ struct SampleLibrary {
     }
     /** One map line = dest|note|vel|keytrack[|set]; the file is dir/<prefix><dest>. Lines of skipIds' packs are ignored. */
     int loadLines (const juce::File& dir, const juce::StringArray& lines, const juce::String& prefix, juce::AudioFormatManager& fm,
-                   const juce::StringArray& skipIds = {}) {
+                   const juce::StringArray& skipIds = {}, const juce::String& sourceId = {}) {
         int n = 0;
         for (auto& l : lines) {
             auto t = juce::StringArray::fromTokens (l, "|", ""); if (t.size() < 4 || l.startsWith ("#")) continue;
@@ -181,31 +209,92 @@ struct SampleLibrary {
             if (s0 > 0) { juce::AudioBuffer<float> b (1, len + 1 - s0); b.copyFrom (0, 0, z->data, 0, s0, len + 1 - s0); z->data = std::move (b); }
             auto& dst = t.size() >= 5 && t[4] == "drums" ? drums : t.size() >= 5 && t[4] == "bass" ? bass
                       : t.size() >= 5 && t[4] == "keys" ? keys : setFor (rel);   // 5th field = chair set (packs)
-            dst.zones.push_back (std::move (z)); ++n;
+            std::shared_ptr<SampleZone> zone (std::move (z));
+            dst.zones.push_back (zone);
+            if (&dst == &drums) {   // also file it under its own kit, split by source pack
+                juce::String src = sourceId;
+                if (src.isEmpty()) { auto parts = juce::StringArray::fromTokens (rel.replaceCharacter ('\\', '/'), "/", "");
+                    if (parts.size() >= 2 && parts[0] != "drums" && parts[0] != "bass" && parts[0] != "keys") src = parts[0]; }
+                const juce::String kit = src == "base" || src.isEmpty() ? "vintage"
+                                       : src == "karoryfer-big-rusty-drums" ? "rusty"
+                                       : src == "karoryfer-swirly-drums" ? "swirly"
+                                       : src == "karoryfer-frankensnare-claps" ? "claps"
+                                       : src == "virtuosity-drums-jazz" ? "jazz"
+                                       : src == "vcsl-hand-percussion" ? "percussion" : src;
+                auto& slot = drumKits[kit]; if (slot == nullptr) slot = std::make_unique<ZoneSet>();
+                slot->zones.push_back (zone);
+            }
+            ++n;
         }
         return n;
     }
-    int loadMap (const juce::File& dir, juce::AudioFormatManager& fm, const juce::StringArray& skipIds = {}) {
+    int loadMap (const juce::File& dir, juce::AudioFormatManager& fm, const juce::StringArray& skipIds = {}, const juce::String& sourceId = {}) {
         juce::StringArray lines; dir.getChildFile ("samples.map").readLines (lines);
-        return loadLines (dir, lines, {}, fm, skipIds);
+        return loadLines (dir, lines, {}, fm, skipIds, sourceId);
+    }
+    /** Build playable composite kits + percussion set from the raw per-pack kits (see drumKits note). */
+    void buildKitSets() {
+        auto raw = [this] (const juce::String& id) -> ZoneSet* { auto it = drumKits.find (id);
+            return it != drumKits.end() && ! it->second->zones.empty() ? it->second.get() : nullptr; };
+        auto composite = [this, &raw] (const juce::String& id, const juce::String& primary, const juce::String& fallback,
+                                       std::initializer_list<int> fallbackNotes) {
+            auto set = std::make_unique<ZoneSet>();
+            if (auto* p = raw (primary)) for (auto& z : p->zones) set->zones.push_back (z);
+            if (auto* fb = raw (fallback)) {
+                auto* prim = raw (primary);
+                for (auto& z : fb->zones) {
+                    bool wanted = false; for (int n : fallbackNotes) wanted |= z->root == n;
+                    if (wanted && (prim == nullptr || ! prim->hasNote (z->root))) set->zones.push_back (z);   // all RR/vel layers of a missing articulation
+                }
+            }
+            if (set->zones.empty()) if (auto* fb = raw (fallback)) for (auto& z : fb->zones) set->zones.push_back (z);
+            if (! set->zones.empty()) kitSets[id] = std::move (set);
+        };
+        composite ("vintage", "vintage", "rusty", { 51, 53, 59 });            // Vintage + Big Rusty ride/bell
+        composite ("rusty", "rusty", "vintage", { 44, 41, 45, 48 });          // Rusty + Vintage pedal-hat/toms
+        composite ("swirly", "swirly", "vintage", { 36, 37, 41, 45, 48 });    // brushed kit, core gaps from Vintage
+        composite ("jazz", "jazz", "vintage", { 37, 41, 45, 48 });            // Virtuosity jazz, core gaps from Vintage
+        for (auto& kv : drumKits)   // any other installed drum pack is its own kit, core notes filled from Vintage
+            if (kv.first != "vintage" && kv.first != "rusty" && kv.first != "swirly" && kv.first != "jazz"
+                && kv.first != "claps" && kv.first != "percussion" && ! kv.second->zones.empty())
+                composite (kv.first, kv.first, "vintage", { 36, 37, 38, 41, 42, 44, 45, 46, 48, 49 });
+        // Missing-articulation borrowing into EVERY playable kit (only notes the kit lacks, so kit
+        // separation / round-robin behaviour is preserved): clap 39, china 52, splash 55,
+        // crash2/sizzle 57, flat ride 59.
+        for (auto& kv : kitSets) {
+            auto borrow = [&] (const char* from, std::initializer_list<int> notes) {
+                std::set<int> lacks; for (int n : notes) if (! kv.second->hasNote (n)) lacks.insert (n);
+                if (auto* srcSet = raw (from)) for (auto& z : srcSet->zones)
+                    if (lacks.count (z->root)) kv.second->zones.push_back (z);   // all layers of a missing note
+            };
+            borrow ("claps", { 39 }); borrow ("swirly", { 52, 55 }); borrow ("jazz", { 55, 57, 59 });
+        }
+        if (auto* p = raw ("percussion")) for (auto& z : p->zones) percussionSet.zones.push_back (z);
+        if (auto* v = raw ("vintage")) for (auto& z : v->zones)
+            if (z->root == 37 || z->root == 44 || z->root == 41) percussionSet.zones.push_back (z);
+        if (auto* cl = raw ("claps")) { const bool lacks39 = ! percussionSet.hasNote (39);
+            for (auto& z : cl->zones) if (z->root == 39 && lacks39) percussionSet.zones.push_back (z); }
     }
     bool load (bool includeUserPacks = true) {
         juce::AudioFormatManager fm; fm.registerBasicFormats();
         folder = bundledRoot();
         if (folder != juce::File()) {
-            if (folder.getChildFile ("samples.map").existsAsFile()) loadedBase = loadMap (folder, fm);
+            if (folder.getChildFile ("samples.map").existsAsFile()) loadedBase = loadMap (folder, fm, {}, "base");
             const auto packsDir = folder.getChildFile ("packs");
             for (auto& id : bundledPackIdList()) {   // sorted: the same order on every run
                 juce::StringArray lines; packsDir.getChildFile (id).getChildFile ("pack.map").readLines (lines);
                 bundledPackIds.add (id);
-                loadedBundledPacks += loadLines (packsDir, lines, id + "/", fm);
+                loadedBundledPacks += loadLines (packsDir, lines, id + "/", fm, {}, id);
             }
             loaded += loadedBase + loadedBundledPacks;
         }
         if (includeUserPacks && userSamplesDir().getChildFile ("samples.map").existsAsFile()) {
             loadedUser = loadMap (userSamplesDir(), fm, bundledPackIds); loaded += loadedUser;
         }
-        for (auto* s : { &drums, &bass, &keys }) s->finalise();
+        buildKitSets();
+        for (auto* s : { &drums, &bass, &keys, &percussionSet }) s->finalise();
+        for (auto& kv : drumKits) kv.second->finalise();
+        for (auto& kv : kitSets) kv.second->finalise();
         return loaded > 0;
     }
 };

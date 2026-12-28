@@ -6,7 +6,7 @@ Version 0.2.0-beta. On first run FtheBand copies your saved settings, session an
 
 A play-along jam app with an adaptive backing band and per-track stem recording. See DESIGN.md for the architecture and roadmap.
 
-**Public beta:** download the Windows build from the [latest release](https://github.com/thenotagjesus/ftheband/releases/latest). Ideas and suggestions go in [Discussions](https://github.com/thenotagjesus/ftheband/discussions), bugs in [Issues](https://github.com/thenotagjesus/ftheband/issues). FtheBand is free and open source (AGPL-3.0-only); pay what you want (suggested $3), and 50% of earnings go to cancer charities. The exe is not code-signed yet, so Windows SmartScreen or Smart App Control may warn about it.
+**Public beta:** download the Windows build from the [v0.1.0-beta release](https://github.com/thenotagjesus/ftheband/releases/tag/v0.1.0-beta). Ideas and suggestions go in [Discussions](https://github.com/thenotagjesus/ftheband/discussions), bugs in [Issues](https://github.com/thenotagjesus/ftheband/issues). FtheBand is free and open source (AGPL-3.0-only); pay what you want (suggested $3), and 50% of earnings go to cancer charities. The exe is not code-signed yet, so Windows SmartScreen or Smart App Control may warn about it.
 
 ## Build (Windows 11, VS Build Tools 2022, CMake, Ninja, git)
 ```powershell
@@ -14,7 +14,7 @@ A play-along jam app with an adaptive backing band and per-track stem recording.
 .\build.ps1 -NoAsio    # WASAPI/DirectSound only
 .\build.ps1 -AsioSdk C:\sdk\ASIOSDK   # use a local SDK
 ```
-The output is `build\Ftheband_artefacts\Release\FtheBand.exe`. To make a release zip (`dist\FtheBand-0.2.0-beta-win-x64.zip`) run `.\tools\package-win.ps1 -Commit <git-hash>` (the hash is stamped into `SOURCE.txt`; it is read from git if you omit it): it builds, downloads the six CC0 sample packs listed in `catalog\packs.json` (cached in `%LOCALAPPDATA%\Ftheband-pack-cache`, every file checked against its SHA-256) and lays everything out next to `FtheBand.exe` (see "What is in the zip" below). Use `-NoBaseSamples` to leave out the base drum/bass/keys set, or `-PackCache <dir>` to choose the cache folder. JUCE 8.0.8 is fetched by CMake FetchContent. The ASIO SDK comes from Steinberg's official download (https://www.steinberg.net/asiosdk, dual GPLv3/proprietary licence), pinned to 2.3.4 with a SHA-256 check.
+The output is `build\Ftheband_artefacts\Release\FtheBand.exe`. To make a release zip (`dist\FtheBand-0.2.0-beta-win-x64.zip`) run `.\tools\package-win.ps1 -Commit <git-hash>` (the hash is stamped into `SOURCE.txt`; it is read from git if you omit it): it builds, downloads the nine CC0 sample packs listed in `catalog\packs.json` (cached in `%LOCALAPPDATA%\Ftheband-pack-cache`, every file checked against its SHA-256) and lays everything out next to `FtheBand.exe` (see "What is in the zip" below). Use `-NoBaseSamples` to leave out the base drum/bass/keys set, or `-PackCache <dir>` to choose the cache folder. JUCE 8.0.8 is fetched by CMake FetchContent. The ASIO SDK comes from Steinberg's official download (https://www.steinberg.net/asiosdk, dual GPLv3/proprietary licence), pinned to 2.3.4 with a SHA-256 check.
 
 ### Plug-in hosting (VST3 / VST2 / VST1)
 - **VST3** hosting is always built in, on Windows and Linux.
@@ -31,7 +31,7 @@ ASIO is always off on Linux.
 
 ## Credits and licence notes
 
-- Wurlitzer EP200 samples by Greg Sullivan (http://www.sullivang.net/), SFZ mapping by kinwie, from https://github.com/sfzinstruments/GregSullivan.E-Pianos, licensed under **Creative Commons Attribution 3.0 Unported** (https://creativecommons.org/licenses/by/3.0/). Unmodified; resampled and re-pitched on playback. Full credit in `CREDITS.md` and `samples\CREDITS.txt` in the zip.
+- Wurlitzer EP200 samples by Greg Sullivan (http://www.sullivang.net/), SFZ mapping by kinwie, from https://github.com/sfzinstruments/GregSullivan.E-Pianos, licensed under **Creative Commons Attribution 3.0 Unported** (https://creativecommons.org/licenses/by/3.0/). Full credit in `CREDITS.md` and `samples\CREDITS.txt` in the zip.
 - Drums, bass, organ, strings and the other packs are CC0 1.0 (Karoryfer Samples, Versilian Studios and others, see `CREDITS.md`).
 - Built with JUCE 8.0.8 (AGPLv3). Bundled-library notices are in `THIRD-PARTY-NOTICES.md`.
 - Source offer (AGPLv3): `SOURCE.txt` and https://github.com/thenotagjesus/ftheband
@@ -39,11 +39,11 @@ ASIO is always off on Linux.
 ## What is in the zip
 ```
 FtheBand.exe
-README.md  LICENSE  LICENSING.md  CREDITS.md  THIRD-PARTY-NOTICES.md  SOURCE.txt
+README.md  DEMO-README.txt  LICENSE  LICENSING.md  CREDITS.md  THIRD-PARTY-NOTICES.md  SOURCE.txt
 samples\            base sample set + samples.map          (loaded automatically, no download needed)
-samples\packs\<id>\ the 6 bundled CC0 packs, each with pack.map + pack.json + its licence/credits
+samples\packs\<id>\ the 9 bundled CC0 packs, each with pack.map + pack.json + its licence/credits
 ```
-Unzip anywhere and run `FtheBand.exe`; it finds `samples\` next to itself. The **Get more sounds** tab lists the bundled packs as *installed, bundled*. Packs you download later go to `%APPDATA%\Ftheband\samples` and never replace a bundled pack with the same id. The CC0 packs need no attribution, but their credits are kept in `CREDITS.md` and shown in the app's About tab anyway.
+Unzip anywhere and run `FtheBand.exe`; it finds `samples\` next to itself. There is also a per-user installer (`FtheBand-<version>-Setup.exe`, no admin rights) built from `tools\installer.iss`. Plain install/demo steps are in `DEMO-README.txt`. First run seats the four-chair band (Drums, Bass, Keys/EP, Percussion) and works with no ASIO driver via built-in low-latency Windows Audio. The **Get more sounds** tab lists the bundled packs as *installed, bundled*. Packs you download later go to `%APPDATA%\Ftheband\samples` and never replace a bundled pack with the same id. The CC0 packs need no attribution, but their credits are kept in `CREDITS.md` and shown in the app's About tab anyway.
 
 ## Audio setup: pick one (Windows)
 FtheBand never needs a third-party driver. In order of preference when you have not chosen anything yet:
@@ -75,9 +75,9 @@ The cable and the Realtek have separate clocks, so expect a possible occasional 
 ## Amp sims and effects
 1. On the **Inserts** tab, click **Plug-ins...**, then **Options... → Scan for new or updated VST3 plug-ins**. The scan starts with the default folders (`C:\Program Files\Common Files\VST3`; on Linux `~/.vst3`, `/usr/lib/vst3`, `/usr/local/lib/vst3`). Add your own folders in that prompt; they are remembered. On a VST2 build there is also a VST scan option, so you can add your `VstPlugins` folder.
 2. The plug-in list is saved to `%APPDATA%\Ftheband\plugins.xml`. A plug-in that crashes the scanner is blacklisted on the next scan.
-3. Click an **Insert 1–4** slot, choose **Load plug-in**, and pick your amp sim. Its editor opens in its own window; use **Edit** to reopen it. Each slot has a **Bypass** toggle.
-4. The signal path is: guitar → optional metal drive (off by default; Gain / Tone / Level on the Inserts tab) → Insert 1 → 2 → 3 → 4 → GuitarFX fader → *GuitarFX stem* and speakers. The **GuitarDI stem is always dry**, so you can re-amp it later.
-5. Total plug-in latency (`getLatencySamples` of the active slots) is shown above the slots. While a plug-in is being swapped, the dry signal is delayed by that same latency, so the sound does not jump. Stem latency compensation is in progress (Victor's branch). The metal drive's oversampler latency is reported but not yet compensated, so when the drive is on, GuitarFX may lag the DI and band by that amount.
+3. Click a slot — **Input** (your guitar) or **Insert 2–5** (the four band chairs) — choose **Load plug-in**, and pick your amp sim or effect. Its editor opens in its own window; use **Edit** to reopen it. Each slot has a **Bypass** toggle. No third-party plug-ins are bundled.
+4. The signal path is: guitar → **Input** insert → GuitarFX fader → *GuitarFX stem* and speakers. Each chair runs through its own insert (Insert 2–5) before the monitor mix and its stem, so stems include the insert. The **GuitarDI stem is always dry**, so you can re-amp it later.
+5. Total plug-in latency (`getLatencySamples` of the active slots) is shown above the slots. While a plug-in is being swapped, the dry signal is delayed by that same latency, so the sound does not jump.
 6. Loaded plug-ins, their full state and bypass settings are saved with the device setup in `%APPDATA%\Ftheband\session.xml` and restored at launch.
 
 ## Use
@@ -98,8 +98,9 @@ The cable and the Realtek have separate clocks, so expect a possible occasional 
   and riffs are all expected. The band's bass chair plays normally by default. Two optional toggles, both off by default:
   **Bass chair octave up** (the bass moves up an octave and plays sparse roots and fifths) and **Mute bass chair**.
 
-**Band tab:** this holds the style (Rock, Funk, Blues, Ballad, or Metal: tight double-kick and root-locked chug bass that follow how hard you pick), fallback tempo, master and input level, and up to 8 **chairs** (Drums, Bass, Keys/EP, Organ, Pad,
-Rhythm guitar), each with a role, gain, mute and solo. **Inserts tab:** the optional metal drive and amp-sim inserts (see above). **Audio tab:** device setup.
+**Band tab:** this holds the style (Rock, Funk, Blues, Ballad, or Metal: tight double-kick and root-locked chug bass that follow how hard you pick), fallback tempo, master, band and input level, auto-level, humanize/swing/layback, a **Drummer** selector (nine named drummers: kit + groove + personality, from Vintage and Rusty Rock to Brushes and Jazz Ride), and up to 4 **chairs** (Drums, Bass, Keys/EP, Percussion), each with a role, gain, mute and solo. **Inserts tab:** Input (guitar) plus Insert 2–5 (one per chair), see above. **Audio tab:** device setup.
+
+**MIDI arrangements:** on the Jam tab below Record stems / Open takes, **Import MIDI Arrangement** loads a .mid song. The MIDI file is the authority: tempo, bars and chords come from the file and the band locks to it instead of following the guitar away from the song. Modes are Exact Song, Hybrid (per-chair MIDI/generative/off) and MIDI-guided jam (the band improvises over the song form), with loop, count-in, tempo scale, transpose, seek and **Mute my part** for the guitar/lead track.
 **About tab:** version, licence, credits, and a Donate link if one is configured.
 
 **Record stems** writes aligned 24-bit WAVs (GuitarDI, GuitarFX and one per chair) to `Music/Ftheband Takes`.
@@ -162,6 +163,6 @@ the two devices separate:
   (e.g. ~17 ms instead of 28 ms with a 480-sample WASAPI input). Audio tab: "Low-latency input mode" tries WASAPI
   IAudioClient3 at the smallest period first (falls back automatically); "Output buffer" picks the ASIO/WASAPI buffer (64-128 recommended).
 * The Jam tab shows FIFO + driver in/out + insert latency = total. Recorded stems are delay-compensated for plug-in (PDC) and round-trip latency;
-  stem compensation is otherwise in progress (Victor's branch), and the metal drive's oversampler latency is reported but not yet included. Use "Recording trim" if your takes are still offset.
+  Use "Recording trim" if your takes are still offset.
 * Microphone: pick it on the Audio tab; gain, meter and "Monitor mic" (default off) on the Jam tab. It is recorded as its own
   sample-aligned "Mic" stem and never feeds the chord/tempo follower.

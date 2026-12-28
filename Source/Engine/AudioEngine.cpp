@@ -13,7 +13,9 @@ AudioEngine::AudioEngine() : juce::Thread ("Analysis")
     for (int i = 0; i < MaxChairs; ++i) { chairGain[(size_t) i] = 0.8f; chairMute[(size_t) i] = false; chairSolo[(size_t) i] = false; }
     library = std::make_shared<SampleLibrary>(); library->load();
     band.prepare (sampleRate.load());
-    setChairs ({ { ChairType::Drums, 0, 0.9f }, { ChairType::Bass, 0, 0.95f }, { ChairType::Keys, 0, 0.6f } });
+    // First-run demo lineup: Drums, Bass, Keys/EP, Percussion.
+    setChairs ({ { ChairType::Drums, 0, 0.9f }, { ChairType::Bass, 0, 0.95f }, { ChairType::Keys, 0, 0.6f },
+                 { ChairType::Percussion, 0, 0.5f } });
     tracker.setInstrument ((InputInstrument) instrument.load()); tracker.prepare (sampleRate.load());
     startThread (juce::Thread::Priority::high);
 }
@@ -25,7 +27,7 @@ std::unique_ptr<BandConfig> AudioEngine::makeConfig (const std::vector<ChairSpec
     auto cfg = std::make_unique<BandConfig>(); auto names = chairTypeNames();
     for (size_t i = 0; i < specs.size() && i < (size_t) MaxChairs; ++i) {
         auto c = std::make_unique<Chair>(); c->type = specs[i].type; c->role = specs[i].role; c->name = names[(int) specs[i].type];
-        c->inst = makeInstrument (specs[i].type, library.get());
+        c->inst = makeInstrument (specs[i].type, library.get(), drummerById (drummerId).kit);
         c->gain = chairGain[i].load(); c->mute = chairMute[i].load(); c->solo = chairSolo[i].load();
         cfg->chairs.push_back (std::move (c));
     }
@@ -72,6 +74,39 @@ juce::StringArray AudioEngine::stemNames() const
     if (micActive.load()) s.add ("Mic");
     return s;
 }
+bool AudioEngine::loadMidiFile (const juce::File& f)
+{
+    auto song = std::make_shared<MidiSong>();
+    juce::String err;
+    if (! loadMidiSong (f, *song, err)) { midiError = err; return false; }
+    midiError.clear();
+    midiSong = song;
+    midiSettings.song = song;
+    midiSettings.tracks.clear();
+    for (auto& t : song->tracks) { MidiTrackSettings ts; ts.chair = t.assignedChair; midiSettings.tracks.push_back (ts); }
+    // Ensure every assigned chair type exists (preserve Shaun's existing chairs/gains; append missing, max 4).
+    auto specs = getChairs();
+    for (auto& t : song->tracks) {
+        if (t.assignedChair < 0 || specs.size() >= (size_t) MaxChairs) continue;
+        if (std::none_of (specs.begin(), specs.end(), [&] (const ChairSpec& c) { return (int) c.type == t.assignedChair; })) {
+            const float g = t.assignedChair == 0 ? 0.9f : t.assignedChair == 1 ? 0.95f : t.assignedChair == 3 ? 0.5f : 0.6f;
+            specs.push_back ({ (ChairType) t.assignedChair, 0, g, false, false });
+        }
+    }
+    setChairs (specs);
+    submitMidiSettings();
+    band.midiStop();
+    return true;
+}
+void AudioEngine::submitMidiSettings()
+{
+    if (midiSong == nullptr) return;
+    midiSettings.song = midiSong;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        if (band.submitMidiConfig (std::make_unique<MidiConfig> (midiSettings))) return;
+        juce::Thread::sleep (10); band.collectGarbage();
+    }
+}
 bool AudioEngine::startRecording (const juce::File& folder)
 {
     const auto names = stemNames();
@@ -116,7 +151,6 @@ void AudioEngine::prepareOffline (double sr, int bs)
 {
     sampleRate = sr; blockSize = bs;
     buses.setSize (NumBuses, MaxChunk, false, true, true); recTap.setSize (NumBuses, MaxChunk, false, true, true);
-    drive.prepare (sampleRate.load(), MaxChunk);
     plugins.prepare (sampleRate.load(), MaxChunk);    // the chain only ever sees MaxChunk-sized pieces (no extra block of delay)
     updateStemDelays();
     band.collectGarbage();
@@ -169,12 +203,10 @@ void AudioEngine::processChunk (const float* in, const float* mic, float* const*
     float* di = buses.getWritePointer (0); float* fx = buses.getWritePointer (1);
     if (in != nullptr) juce::FloatVectorOperations::copy (di, in, n);
 
-    float peak = 0, sumSq = 0; const bool drv = placeholderDrive.load();
+    float peak = 0, sumSq = 0;
     for (int i = 0; i < n; ++i) { const float x = di[i]; peak = juce::jmax (peak, std::abs (x)); sumSq += x * x; fx[i] = x; }
-    if (drv) { if (! driveWasOn) drive.reset(); drive.process (fx, n); }   // optional metal drive (MetalDrive.h); clean DI by default, DI stem always dry
-    driveWasOn = drv;
     inputPeak = juce::jmax (peak, inputPeak.load() * 0.95f); inputRms = std::sqrt (sumSq / (float) juce::jmax (1, n));
-    plugins.process (fx, n);
+    plugins.processSlot (0, fx, n);   // Input insert
 
     // ---- feed the analysis thread: lock-free, no wake-up call (the analysis thread polls every 2 ms)
     if (fifo.getFreeSpace() >= n) {
@@ -191,15 +223,32 @@ void AudioEngine::processChunk (const float* in, const float* mic, float* const*
     if (s.session == sessionApplied) {
         follower.chord = s.chord; follower.keyTonic = s.key.tonic; follower.keyMinor = s.key.minor; follower.intensity = s.intensity;
         follower.silent = s.silent; follower.countIn = s.countIn; follower.lastOnsetSample = s.lastOnset - rtNow; follower.lastActiveSample = s.lastActive - rtNow;   // input time -> when it was played
+        const bool midiAuthority = band.midiLoaded.load() && band.midiPlayingNow.load();
         if (s.beatLocked && s.lockGeneration != seenLock && s.bpm > 0) {
-            seenLock = s.lockGeneration; band.bpm = s.bpm;
-            band.alignBeatTo (s.beatPhase - rtNow + (int64_t) std::llround (60.0 * sampleRate.load() / s.bpm), true);   // band lands on the beat as heard
+            seenLock = s.lockGeneration;
+            if (! midiAuthority) {   // guitar count-in lock only counts when no arrangement is in charge
+                band.bpm = s.bpm;
+                band.alignBeatTo (s.beatPhase - rtNow + (int64_t) std::llround (60.0 * sampleRate.load() / s.bpm), true);
+            }
         }
     } else { follower.silent = true; follower.countIn = true; }
     if (! s.beatLocked || s.session != sessionApplied) band.bpm = fallbackBpm.load();
+    if (band.midiLoaded.load() && band.midiPlayingNow.load() && band.midiBpmNow.load() > 0) band.bpm = band.midiBpmNow.load();
 
+    // ---- MIDI AUTHORITY: file tempo/bars/chords win; generative/hybrid chairs subordinate.
+    // Exact mode preserved (generative chairs off, follower unused for them).
+    const bool midiPlaying = band.midiPlayingNow.load();
+    if (band.midiLoaded.load() && midiPlaying && band.midiModeNow.load() != (int) MidiMode::Exact) {
+        applyMidiAuthority (follower, band.midiChordRoot.load(), band.midiChordType.load(), sessionClock);
+        if (! prevMidiPlaying && band.state == Band::Out) band.requestStart();
+    }
+    prevMidiPlaying = midiPlaying;
     // ---- band
     band.style = style.load();
+    band.humanize = humanize.load(); band.swingScale = swingScale.load(); band.laybackMs = laybackMs.load();
+    band.ghostDensity = ghostDensity.load(); band.fillFrequency = fillFrequency.load();
+    band.velocityCurve = velocityCurve.load(); band.rideAmount = rideAmount.load();
+    band.tomHigh = tomHigh.load(); band.tomMid = tomMid.load(); band.tomLow = tomLow.load();
     band.playerIsBass = bassGiveWay.load(); band.holdBars = holdBars.load(); band.startMode = startMode.load(); band.countInClick = countInClick.load();
     if (phaseAtomic.load() == (int) Phase::Listening && bandStartReq.exchange (false)) band.requestStart();
     band.muteBassForBassPlayer = muteBassChair.load();
@@ -209,6 +258,28 @@ void AudioEngine::processChunk (const float* in, const float* mic, float* const*
             ch.gain = chairGain[(size_t) c].load(); ch.mute = chairMute[(size_t) c].load(); ch.solo = chairSolo[(size_t) c].load(); }
     float* chairOut[MaxChairs]; for (int c = 0; c < MaxChairs; ++c) chairOut[c] = buses.getWritePointer (NumFixedStems + c);
     band.process (follower, chairOut, MaxChairs, n);
+    // ---- auto-level rider: measure guitar (FX, as monitored) vs band sum, ease trim toward equal loudness.
+    // Slow + bounded + frozen in silence, so it rides levels instead of pumping; off = trim eases back to 1.
+    {
+        float gSq = 0, bSq = 0;
+        for (int i = 0; i < n; ++i) gSq += fx[i] * fx[i];
+        for (int c = 0; c < nc; ++c) for (int i = 0; i < n; ++i) bSq += chairOut[c][i] * chairOut[c][i];
+        const float gRms = std::sqrt (gSq / (float) juce::jmax (1, n)) * guitarGain.load();
+        const float bRms = std::sqrt (bSq / (float) juce::jmax (1, n)) * bandGain.load();
+        const float envK = 1.0f - std::exp (-(float) n / (0.7f * (float) sampleRate.load()));   // ~0.7 s envelope
+        autoGtrEnv += (gRms - autoGtrEnv) * envK;
+        autoBandEnv += (bRms - autoBandEnv) * envK;
+        float target = 1.0f;
+        if (autoLevel.load() && autoGtrEnv > 0.008f && autoBandEnv > 0.004f && (band.state == Band::Playing || band.midiPlayingNow.load()))
+            target = juce::jlimit (0.3f, 3.0f, (0.85f * autoGtrEnv) / autoBandEnv);   // env is pre-trim; band a touch under guitar
+        else if (autoLevel.load())
+            target = autoTrim;   // frozen: silence / band out keeps the last trim instead of hunting
+        const float rideK = 1.0f - std::exp (-(float) n / (1.5f * (float) sampleRate.load()));  // ~1.5 s ride
+        autoTrim += (target - autoTrim) * rideK;
+        autoLevelTrim = autoTrim;
+    }
+    for (int c = 0; c < nc; ++c) plugins.processSlot (c + 1, chairOut[c], n);   // Insert c+2 = chair c+1; processed chair feeds monitor + stem
+    for (int c = 0; c < nc; ++c) juce::FloatVectorOperations::multiply (chairOut[c], bandGain.load() * autoTrim, n);   // band level (+auto trim): stems + monitor alike
     bandState = (int) band.state; bandChairs = band.numChairs();
     sessionClock += n;
 
@@ -220,10 +291,12 @@ void AudioEngine::processChunk (const float* in, const float* mic, float* const*
         const float a = (pan + 1) * juce::MathConstants<float>::halfPi * 0.5f;
         if (L) juce::FloatVectorOperations::addWithMultiply (L, src, std::cos (a) * g * 1.4142f, n);
         if (R) juce::FloatVectorOperations::addWithMultiply (R, src, std::sin (a) * g * 1.4142f, n); };
-    if (monitorGuitar.load()) add (fx, -0.2f, guitarGain.load());
+    const float mix = juce::jlimit (-1.0f, 1.0f, inputBandMix.load());
+    const float gtrMix = std::pow (10.0f, -6.0f * mix / 20.0f), bandMix = std::pow (10.0f, 6.0f * mix / 20.0f);
+    if (monitorGuitar.load()) add (fx, -0.2f, guitarGain.load() * gtrMix);
     // the band's latest output pre-gain is already in its bus (Band applies chair gain/mute/solo)
     buses.applyGain (1, 0, n, guitarGain.load());   // GuitarFX stem = what you hear (DI stays raw)
-    for (int c = 0; c < nc; ++c) add (chairOut[c], pans[c], 1.0f);
+    for (int c = 0; c < nc; ++c) add (chairOut[c], pans[c], bandMix);
     // ---- microphone: own bus (Mic stem), never into the analysis FIFO; monitored only on request
     float* mb = buses.getWritePointer (MicBus);
     if (mic != nullptr) {
@@ -249,7 +322,7 @@ void AudioEngine::processChunk (const float* in, const float* mic, float* const*
     const float mg = masterGain.load();
     for (auto* ch : { L, R }) if (ch) juce::FloatVectorOperations::multiply (ch, mg, n);
     // ---- safety limiter (was a hard clip at +-1: monitored guitar + band + inserts summed past 0 dBFS = crackle on every peak)
-    {   const float ceil = 0.94f, rel = 1.0f - std::exp (-1.0f / (0.15f * (float) sampleRate.load())); int64_t overs = 0;
+    {   const float ceil = 0.94f, rel = 1.0f - std::exp (-1.0f / (0.08f * (float) sampleRate.load())); int64_t overs = 0;
         for (int i = 0; i < n; ++i) {
             const float pk = juce::jmax (L ? std::abs (L[i]) : 0.0f, R ? std::abs (R[i]) : 0.0f);
             if (pk > 1.0f) ++overs;

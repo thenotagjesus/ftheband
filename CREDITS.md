@@ -12,7 +12,7 @@ download is pinned to the commit below. The full file list is in `assets/samples
 | Bass: "darkblack" fingered, 8 notes × 3 velocity layers × 2 RR | **Black And Blue Basses** by Karoryfer Samples | **CC0 1.0** (GitHub licence: CC0-1.0) | https://github.com/sfzinstruments/karoryfer.black-and-blue-basses @ 6e7d674cdb41 | None |
 | Keys / EP: Wurlitzer EP200, all notes/layers (FLAC) | **Greg Sullivan E-Pianos** (samples by Greg Sullivan, http://www.sullivang.net/; SFZ mapping by kinwie) | **CC BY 3.0 Unported** (README "License" section → https://creativecommons.org/licenses/by/3.0/) | https://github.com/sfzinstruments/GregSullivan.E-Pianos @ 8c3e581acda3 | **Attribution required**: keep this credit in the app's About box, README and any download page, link the licence, and say the samples were unmodified; resampled and re-pitched on playback. |
 
-The Organ, Pad/Strings and Rhythm Guitar chairs are synthesised in code (`Source/Engine/PolySynth.h`), so they
+Fallback voices for Keys/Bass when samples are absent are synthesised in code (`Source/Engine/PolySynth.h`), so they
 use no third-party assets. The test guitar used by `--eval` and `--render-demo` is synthesised as well
 (`Source/Test/GuitarSynth.h`).
 
@@ -59,3 +59,9 @@ Subsets: Big Rusty Drums uses the close mics only (kick, snare centre+side stick
 ## Bundled in the release zip
 Release zips made with `tools\package-win.ps1` include all six packs above under `samples\packs\<id>\` (files verified against the SHA-256 in `catalog/packs.json`, with a `CREDIT.txt` per pack and `samples\CREDITS.txt`) plus the base set listed at the top of this file under `samples\`. The app loads them straight from the folder next to `FtheBand.exe`, lists them as "installed, bundled" in *Get more sounds*, and includes their credit lines in the About tab.
 The zip carries **no** drivers or installers. FlexASIO 1.10b (MIT, https://github.com/dechamps/FlexASIO) is an optional download that FtheBand makes only after the user confirms, from the official GitHub release (https://github.com/dechamps/FlexASIO/releases/tag/flexasio-1.10b); it is not bundled. Its licence and its libraries' licences are in `THIRD-PARTY-NOTICES.md`. ASIO4ALL is not bundled or downloaded (FtheBand only opens https://asio4all.org).
+
+## Added 2026-12-26 (CC0 subsets)
+- Swirly Drums by Karoryfer Samples - CC0 1.0 - brushed kit incl. china/splash (subset, commit c40dafe)
+- Frankensnare by Karoryfer Samples - CC0 1.0 - hand claps (subset, commit 9151c2d)
+- Virtuosity Drums by Versilian Studios and Karoryfer Samples, drummer Austin McMahon - CC0 1.0 - jazz kit overheads (subset, commit 9f04cf9)
+

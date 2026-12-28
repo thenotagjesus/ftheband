@@ -1,7 +1,7 @@
 FtheBand: source code offer (GNU Affero General Public License, version 3)
 ==========================================================================
 
-Program:   FtheBand 0.1.0-beta
+Program:   FtheBand 0.2.0-beta
 Commit:    @COMMIT@
 Licence:   GNU AGPL v3 only (see LICENSE)
 Source:    https://github.com/thenotagjesus/ftheband

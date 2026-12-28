@@ -96,6 +96,85 @@ struct JamPage : Content {
     juce::ToggleButton micMon { "Monitor mic" };
     juce::ComboBox startMode; juce::ToggleButton clickIn { "1-bar click" }; juce::Label bandLamp;
     juce::Rectangle<int> chordArea, chromaArea, meterArea;
+
+    // ---- Import MIDI Arrangement (Jam tab, below Record stems / Open takes)
+    juce::TextButton midiImport { "Import MIDI Arrangement" }, midiPlay { "Play" }, midiPause { "Pause" }, midiStop { "Stop" },
+                     midiMuteMine { "Mute my part" };
+    juce::ComboBox midiMode;
+    juce::ToggleButton midiLoop { "Loop" }, midiCountIn { "Count-in" };
+    juce::Slider midiTempo { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight },
+                 midiTranspose { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight },
+                 midiSeek { juce::Slider::LinearHorizontal, juce::Slider::NoTextBox };
+    juce::Label midiInfo { {}, "No MIDI arrangement loaded" }, midiPos, midiTempoL { {}, "Tempo" }, midiTransL { {}, "Transpose" };
+    std::array<juce::ComboBox, MaxChairs> midiChairSource;
+    std::array<juce::Label, MaxChairs> midiChairLabel;
+    juce::Viewport midiTrackView; juce::Component midiTrackContent;
+    struct MidiRow { juce::Label name; juce::ComboBox chair; juce::ToggleButton mute { "Mute" }, solo { "Solo" };
+                     juce::Slider gain { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight },
+                                  transpose { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight }; };
+    std::vector<std::unique_ptr<MidiRow>> midiRows;
+    std::unique_ptr<juce::FileChooser> midiChooser;
+    juce::Rectangle<int> midiArea;
+    void midiChanged() { e.submitMidiSettings(); m.saveSession(); }
+    void rebuildMidiTracks() {
+        midiRows.clear(); midiTrackContent.removeAllChildren();
+        if (e.midiSong == nullptr) { midiInfo.setText ("No MIDI arrangement loaded", juce::dontSendNotification); return; }
+        const auto& song = *e.midiSong;
+        midiInfo.setText (song.name + "  |  " + juce::String ((int) song.tracks.size()) + " tracks  |  "
+            + juce::String (song.durationSec, 1) + " s  |  " + juce::String (song.bpmAt (0), 0) + " BPM"
+            + (song.tempos.size() > 1 ? " (tempo changes)" : ""), juce::dontSendNotification);
+        midiSeek.setRange (0, juce::jmax (0.1, song.durationSec), 0.01);
+        auto chairNames = chairTypeNames(); chairNames.insert (0, "Off");
+        for (size_t i = 0; i < song.tracks.size(); ++i) {
+            auto row = std::make_unique<MidiRow>();
+            const auto& t = song.tracks[i];
+            row->name.setText (juce::String ((int) i + 1) + ". " + t.name + "  (ch " + juce::String (t.channel)
+                + (t.program >= 0 ? ", prog " + juce::String (t.program) : "") + ", " + juce::String (t.noteCount) + " notes)",
+                juce::dontSendNotification);
+            styleLabel (row->name, 13);
+            row->chair.addItemList (chairNames, 1);
+            const auto& ts = e.midiSettings.tracks[i];
+            row->chair.setSelectedId (ts.chair + 2, juce::dontSendNotification);
+            row->mute.setToggleState (ts.mute, juce::dontSendNotification);
+            row->solo.setToggleState (ts.solo, juce::dontSendNotification);
+            row->gain.setRange (0, 1.5, 0.01); row->gain.setValue (ts.gain, juce::dontSendNotification);
+            row->gain.setTextBoxStyle (juce::Slider::TextBoxRight, false, 48, 20);
+            row->transpose.setRange (-12, 12, 1); row->transpose.setValue (ts.transpose, juce::dontSendNotification);
+            row->transpose.setTextBoxStyle (juce::Slider::TextBoxRight, false, 44, 20);
+            row->chair.onChange = [this, i] { e.midiSettings.tracks[i].chair = midiRows[i]->chair.getSelectedId() - 2; midiChanged(); };
+            row->mute.onClick = [this, i] { e.midiSettings.tracks[i].mute = midiRows[i]->mute.getToggleState(); midiChanged(); };
+            row->solo.onClick = [this, i] { e.midiSettings.tracks[i].solo = midiRows[i]->solo.getToggleState(); midiChanged(); };
+            row->gain.onValueChange = [this, i] { e.midiSettings.tracks[i].gain = (float) midiRows[i]->gain.getValue(); e.submitMidiSettings(); };
+            row->gain.onDragEnd = [this] { m.saveSession(); };
+            row->transpose.onValueChange = [this, i] { e.midiSettings.tracks[i].transpose = (int) midiRows[i]->transpose.getValue(); e.submitMidiSettings(); };
+            row->transpose.onDragEnd = [this] { m.saveSession(); };
+            for (auto* c : std::initializer_list<juce::Component*> { &row->name, &row->chair, &row->mute, &row->solo, &row->gain, &row->transpose })
+                midiTrackContent.addAndMakeVisible (c);
+            midiRows.push_back (std::move (row));
+        }
+        layoutMidiTracks();
+    }
+    void layoutMidiTracks() {
+        const int w = juce::jmax (700, midiTrackView.getWidth() - 14);
+        midiTrackContent.setSize (w, juce::jmax (30, (int) midiRows.size() * 30));
+        for (size_t i = 0; i < midiRows.size(); ++i) {
+            auto r = juce::Rectangle<int> (0, (int) i * 30, w, 28);
+            auto& row = *midiRows[i];
+            row.name.setBounds (r.removeFromLeft (330));
+            row.chair.setBounds (r.removeFromLeft (140).reduced (0, 2)); r.removeFromLeft (6);
+            row.mute.setBounds (r.removeFromLeft (64)); row.solo.setBounds (r.removeFromLeft (60));
+            row.gain.setBounds (r.removeFromLeft (150)); row.transpose.setBounds (r.removeFromLeft (130));
+        }
+    }
+    void syncMidiFromEngine() {
+        midiMode.setSelectedId ((int) e.midiSettings.mode + 1, juce::dontSendNotification);
+        midiLoop.setToggleState (e.midiSettings.loop, juce::dontSendNotification);
+        midiCountIn.setToggleState (e.midiSettings.countIn, juce::dontSendNotification);
+        midiTempo.setValue (e.midiSettings.tempoScale, juce::dontSendNotification);
+        midiTranspose.setValue (e.midiSettings.transpose, juce::dontSendNotification);
+        for (int i = 0; i < MaxChairs; ++i) midiChairSource[(size_t) i].setSelectedId ((int) e.midiSettings.chairSource[(size_t) i] + 1, juce::dontSendNotification);
+        rebuildMidiTracks();
+    }
     ChordDisplayHold chordHold;   // displayed label only: >= 250 ms hold + vote/hysteresis (detector untouched)
 
     JamPage (MainComponent& mc, AudioEngine& en) : m (mc), e (en) {
@@ -134,6 +213,67 @@ struct JamPage : Content {
         };
         takesBtn.onClick = [] { auto f = juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("Ftheband Takes"); f.createDirectory(); f.startAsProcess(); };
         syncFromEngine();
+        // MIDI arrangement controls
+        for (auto* c : std::initializer_list<juce::Component*> { &midiImport, &midiPlay, &midiPause, &midiStop, &midiMuteMine, &midiMode,
+            &midiLoop, &midiCountIn, &midiTempo, &midiTranspose, &midiSeek, &midiInfo, &midiPos, &midiTempoL, &midiTransL, &midiTrackView })
+            addAndMakeVisible (c);
+        midiTrackView.setViewedComponent (&midiTrackContent, false);
+        midiTrackView.setScrollBarsShown (true, false);
+        styleLabel (midiInfo, 14, accent); styleLabel (midiPos, 13, textDim);
+        styleLabel (midiTempoL, 13, textDim); styleLabel (midiTransL, 13, textDim);
+        midiMode.addItemList ({ "Exact Song", "Hybrid (per-chair)", "MIDI-guided jam" }, 1);
+        midiMode.setTooltip ("The imported arrangement is the AUTHORITY for tempo, bars and chords.\nExact Song: band plays the file exactly.\nHybrid: generative chairs stay locked to the file; your guitar does not pull the band away from the song.\nMIDI-guided jam: generative band plays over the file, subordinate to its tempo/bars/chords.");
+        midiMode.onChange = [this] { e.midiSettings.mode = (MidiMode) (midiMode.getSelectedId() - 1); midiChanged(); };
+        midiLoop.onClick = [this] { e.midiSettings.loop = midiLoop.getToggleState(); midiChanged(); };
+        midiCountIn.onClick = [this] { e.midiSettings.countIn = midiCountIn.getToggleState(); midiChanged(); };
+        midiTempo.setRange (0.5, 1.5, 0.01); midiTempo.setTextValueSuffix ("x");
+        midiTempo.setTextBoxStyle (juce::Slider::TextBoxRight, false, 56, 22);
+        midiTempo.onValueChange = [this] { e.midiSettings.tempoScale = midiTempo.getValue(); e.submitMidiSettings(); };
+        midiTempo.onDragEnd = [this] { m.saveSession(); };
+        midiTranspose.setRange (-12, 12, 1); midiTranspose.setTextValueSuffix (" st");
+        midiTranspose.setTextBoxStyle (juce::Slider::TextBoxRight, false, 56, 22);
+        midiTranspose.onValueChange = [this] { e.midiSettings.transpose = (int) midiTranspose.getValue(); e.submitMidiSettings(); };
+        midiTranspose.onDragEnd = [this] { m.saveSession(); };
+        midiSeek.onDragEnd = [this] { e.midiSeek (midiSeek.getValue()); };
+        midiPlay.onClick = [this] { e.midiPlay(); };
+        midiPause.onClick = [this] { e.midiPause(); };
+        midiStop.onClick = [this] { e.midiStop(); };
+        midiMuteMine.onClick = [this] {
+            if (e.midiSong == nullptr) return;
+            int muted = 0;
+            for (size_t i = 0; i < e.midiSong->tracks.size(); ++i) {
+                const auto& t = e.midiSong->tracks[i];
+                const auto n = t.name.toLowerCase();
+                if (n.contains ("lead") || n.contains ("solo") || n.contains ("guitar") || n.contains ("gtr")) {
+                    e.midiSettings.tracks[i].mute = true; ++muted;
+                }
+            }
+            midiInfo.setText (muted > 0 ? "Muted my part (" + juce::String (muted) + " guitar/lead track(s)) - you play it"
+                                        : "No guitar/lead track found to mute", juce::dontSendNotification);
+            rebuildMidiTracks(); midiChanged();
+        };
+        midiImport.onClick = [this] {
+            midiChooser = std::make_unique<juce::FileChooser> ("Import MIDI Arrangement",
+                juce::File::getSpecialLocation (juce::File::userMusicDirectory), "*.mid;*.midi");
+            midiChooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                [this] (const juce::FileChooser& fc) {
+                    auto f = fc.getResult();
+                    if (f == juce::File()) return;
+                    if (e.loadMidiFile (f)) { syncMidiFromEngine(); m.saveSession(); }
+                    else midiInfo.setText (e.midiError, juce::dontSendNotification);
+                });
+        };
+        { const char* abbr[MaxChairs] = { "Drums", "Bass", "Keys", "Perc" };
+          for (int i = 0; i < MaxChairs; ++i) {
+              midiChairLabel[(size_t) i].setText (abbr[i], juce::dontSendNotification);
+              styleLabel (midiChairLabel[(size_t) i], 12, textDim);
+              midiChairSource[(size_t) i].addItemList ({ "MIDI", "Gen", "Off" }, 1);
+              midiChairSource[(size_t) i].setTooltip ("Hybrid mode source for this chair");
+              midiChairSource[(size_t) i].onChange = [this, i] {
+                  e.midiSettings.chairSource[(size_t) i] = (ChairSource) (midiChairSource[(size_t) i].getSelectedId() - 1); midiChanged(); };
+              addAndMakeVisible (midiChairLabel[(size_t) i]); addAndMakeVisible (midiChairSource[(size_t) i]);
+          } }
+        syncMidiFromEngine();
     }
     /** Start button and Space. Start-when-I-play: toggles the session (armed / stopped). Start-on-button: starts the
         session + band; while listening with the band out, starts the band; otherwise stops (musically). */
@@ -197,6 +337,34 @@ struct JamPage : Content {
         micL.setBounds (row.removeFromLeft (64)); micGain.setBounds (row.removeFromLeft (200)); row.removeFromLeft (8);
         micMon.setBounds (row.removeFromLeft (120)); row.removeFromLeft (16); latency.setBounds (row);
         r.removeFromTop (10);
+        // Import MIDI Arrangement panel (below Record stems / Open takes row)
+        midiArea = r.removeFromTop (292);
+        { auto a = midiArea.reduced (12, 8);
+          auto hrow = a.removeFromTop (34);
+          midiImport.setBounds (hrow.removeFromLeft (210)); hrow.removeFromLeft (10); midiInfo.setBounds (hrow);
+          a.removeFromTop (6);
+          auto trow = a.removeFromTop (32);
+          for (auto* b : { &midiPlay, &midiPause, &midiStop }) { b->setBounds (trow.removeFromLeft (84)); trow.removeFromLeft (6); }
+          midiMode.setBounds (trow.removeFromLeft (190).reduced (0, 2)); trow.removeFromLeft (8);
+          midiLoop.setBounds (trow.removeFromLeft (64)); midiCountIn.setBounds (trow.removeFromLeft (92));
+          midiMuteMine.setBounds (trow.removeFromLeft (130)); trow.removeFromLeft (10);
+          midiTempoL.setBounds (trow.removeFromLeft (48)); midiTempo.setBounds (trow.removeFromLeft (170)); trow.removeFromLeft (8);
+          midiTransL.setBounds (trow.removeFromLeft (66)); midiTranspose.setBounds (trow.removeFromLeft (170));
+          a.removeFromTop (4);
+          auto srow = a.removeFromTop (26);
+          midiPos.setBounds (srow.removeFromRight (300)); midiSeek.setBounds (srow);
+          a.removeFromTop (4);
+          auto crow = a.removeFromTop (30);
+          for (int i = 0; i < MaxChairs; ++i) {
+              midiChairLabel[(size_t) i].setBounds (crow.removeFromLeft (42));
+              midiChairSource[(size_t) i].setBounds (crow.removeFromLeft (76).reduced (0, 2));
+              crow.removeFromLeft (8);
+          }
+          a.removeFromTop (4);
+          midiTrackView.setBounds (a);
+          layoutMidiTracks();
+        }
+        r.removeFromTop (10);
         info.setBounds (r.removeFromBottom (64));
         r.removeFromBottom (10);
         chordArea = r.removeFromLeft (juce::jmin (620, r.getWidth() / 2));
@@ -207,6 +375,7 @@ struct JamPage : Content {
     }
     void paint (juce::Graphics& g) override {
         g.fillAll (bg);
+        g.setColour (panel); g.fillRoundedRectangle (midiArea.toFloat(), panelCorner);
         const auto& s = st();
         // ---- chord panel
         g.setColour (panel); g.fillRoundedRectangle (chordArea.toFloat(), panelCorner);
@@ -281,6 +450,20 @@ struct JamPage : Content {
         if (e.recorder.isRecording()) t << "    REC " << juce::String ((double) e.recorder.samplesWritten() / e.getSampleRate(), 1) << " s -> " << e.recorder.lastFolder.getFullPathName();
         info.setText (t, juce::dontSendNotification);
         latency.setText (m.latencyText (true), juce::dontSendNotification);
+        { auto& band = e.bandRef();
+          const bool loaded = band.midiLoaded.load();
+          midiPlay.setEnabled (loaded); midiPause.setEnabled (loaded); midiStop.setEnabled (loaded); midiMuteMine.setEnabled (loaded);
+          if (! midiSeek.isMouseButtonDown()) midiSeek.setValue (band.midiPositionSec.load(), juce::dontSendNotification);
+          juce::String pos;
+          if (loaded) {
+              const int root = band.midiChordRoot.load();
+              pos << (band.midiCountingIn.load() ? "Count-in...  " : band.midiPlayingNow.load() ? "Playing  " : "Stopped  ")
+                  << "Bar " << band.midiBarNow.load() << "  " << juce::String (band.midiPositionSec.load(), 1) << " / "
+                  << juce::String (band.midiDurationSec.load(), 1) << " s  " << juce::String (band.midiBpmNow.load(), 0) << " BPM";
+              if (root >= 0) pos << "  Chord " << ChordLabel { root, band.midiChordType.load(), root, 1.0f }.name();
+          }
+          midiPos.setText (pos, juce::dontSendNotification);
+        }
         updateEnables();
         repaint();
     }
@@ -291,16 +474,23 @@ struct BandPage : Content {
     MainComponent& m; AudioEngine& e;
     juce::Label holdL { {}, "Keep playing through silence" }, holdHelp { {}, "bars, then a 2-bar fade-out (held notes and their decay count as playing)" };
     juce::Slider hold { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight };
-    juce::Label styleL { {}, "Style" }, bpmL { {}, "Fallback tempo" }, masterL { {}, "Master" }, gtrL { {}, "Input level" };
+    juce::Label styleL { {}, "Style" }, bpmL { {}, "Fallback tempo" }, masterL { {}, "Master" }, gtrL { {}, "Input level" }, bandL { {}, "Band level" }, mixL { {}, "Mix: Input <-> Band" }, humanL { {}, "Humanize" }, swingL { {}, "Swing" }, layL { {}, "Layback" };
     juce::ComboBox style;
     juce::Slider bpm { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight }, master { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight },
-                 gtr { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight };
+                 gtr { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight }, band { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight },
+                 mix { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight },
+                 human { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight }, swing { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight },
+                 lay { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight };
     juce::TextButton addBtn { "+ Add chair" };
+    juce::Label drummerL { {}, "Drummer" }, drummerInfo;
+    juce::ComboBox drummer;
+    juce::ToggleButton autoLevelBtn { "Auto-level band to guitar" }; juce::Label autoLevelReadout;
     struct Card : juce::Component {
         juce::Label title; juce::ComboBox type, role; juce::Slider gain { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight };
         juce::ToggleButton mute { "Mute" }, solo { "Solo" }; juce::TextButton remove { "Remove" };
         Card() { for (auto* c : std::initializer_list<juce::Component*> { &title, &type, &role, &gain, &mute, &solo, &remove }) addAndMakeVisible (c);
-                 type.addItemList (chairTypeNames(), 1); role.addItemList (chairRoleNames(), 1); gain.setRange (0, 1.5, 0.01);
+                 type.addItemList (chairTypeNames(), 1); role.addItemList (chairRoleNames(), 1); gain.setRange (0, 2.5, 0.01);
+                 role.setTooltip ("Role: Percussion = Style texture, Sparse shaker, Busy conga, High claves. Other chairs: Style / Sparse / Busy / High.");
                  gain.setTextBoxStyle (juce::Slider::TextBoxRight, false, 48, 20); gain.setTextValueSuffix (" gain"); gain.setTextBoxStyle (juce::Slider::TextBoxRight, false, 72, 20); styleLabel (title, 17); title.setFont (font (17, true)); }
         void paint (juce::Graphics& g) override { g.setColour (panel); g.fillRoundedRectangle (getLocalBounds().toFloat(), panelCorner); }
         void resized() override {
@@ -314,26 +504,67 @@ struct BandPage : Content {
     juce::OwnedArray<Card> cards;
 
     BandPage (MainComponent& mc, AudioEngine& en) : m (mc), e (en) {
-        for (auto* c : std::initializer_list<juce::Component*> { &styleL, &bpmL, &masterL, &gtrL, &style, &bpm, &master, &gtr, &addBtn }) addAndMakeVisible (c);
-        for (auto* l : { &styleL, &bpmL, &masterL, &gtrL, &holdL }) styleLabel (*l, 14, textDim);
+        for (auto* c : std::initializer_list<juce::Component*> { &styleL, &bpmL, &masterL, &gtrL, &bandL, &mixL, &style, &bpm, &master, &gtr, &band, &mix, &addBtn, &autoLevelBtn, &autoLevelReadout, &humanL, &swingL, &layL, &human, &swing, &lay, &drummerL, &drummer, &drummerInfo }) addAndMakeVisible (c);
+        for (auto* l : { &styleL, &bpmL, &masterL, &gtrL, &bandL, &mixL, &holdL, &humanL, &swingL, &layL, &drummerL }) styleLabel (*l, 14, textDim);
+        styleLabel (drummerInfo, 13, textDim);
         styleLabel (holdHelp, 13, textDim);
         for (auto* c : std::initializer_list<juce::Component*> { &holdL, &hold, &holdHelp }) addAndMakeVisible (c);
         hold.setRange (1, 16, 1); hold.setTextValueSuffix (" bars"); hold.setTextBoxStyle (juce::Slider::TextBoxRight, false, 72, 22);
         hold.onValueChange = [this] { e.holdBars = (int) hold.getValue(); };
         style.addItemList (styleNames, 1);
-        bpm.setRange (50, 220, 1); bpm.setTextValueSuffix (" BPM"); master.setRange (0, 1.5, 0.01); gtr.setRange (0, 2, 0.01);
-        for (auto* s : { &bpm, &master, &gtr }) s->setTextBoxStyle (juce::Slider::TextBoxRight, false, 72, 22);
+        drummer.addItemList (drummerNames(), 1);
+        drummer.setTooltip ("Named drummer: kit + groove style + personality (ghost notes, fills, hit strength, ride vs hat). "
+                            "Picking one sets Style/Humanize/Swing/Layback to its defaults - tweak the sliders after. Kits are split by pack, no hybrid.");
+        drummer.onChange = [this] { const auto& p = drummerPresets()[(size_t) juce::jmax (0, drummer.getSelectedId() - 1)];
+            e.setDrummer (p.id, true); syncFromEngine(); };
+        bpm.setRange (50, 220, 1); bpm.setTextValueSuffix (" BPM"); master.setRange (0, 1.5, 0.01); gtr.setRange (0, 2, 0.01); band.setRange (0, 5, 0.01); band.setSkewFactorFromMidPoint (2.5);
+        band.setTooltip ("Whole backing band vs your guitar. 2.5 (+8 dB) is the default, up to 5.0 (+14 dB); the safety limiter still catches peaks.");
+        band.textFromValueFunction = [] (double v) { return (v <= 0.001 ? juce::String ("-inf") : juce::String (20.0 * std::log10 (v), 1)) + " dB"; };
+        band.valueFromTextFunction = [] (const juce::String& s) { return std::pow (10.0, s.getDoubleValue() / 20.0); };
+        mix.setRange (-1, 1, 0.01); mix.setDoubleClickReturnValue (true, 0.0);
+        mix.setTooltip ("Monitor balance: left = input forward, centre = equal, right = band forward (+-6 dB each side). Recorded stems unchanged.");
+        mix.textFromValueFunction = [] (double v) { return v < -0.005 ? "Input " + juce::String ((int) std::round (-v * 100)) + "%" : v > 0.005 ? "Band " + juce::String ((int) std::round (v * 100)) + "%" : juce::String ("Equal"); };
+        for (auto* s : { &bpm, &master, &gtr, &band, &mix }) s->setTextBoxStyle (juce::Slider::TextBoxRight, false, 72, 22);
         style.onChange = [this] { e.style = style.getSelectedId() - 1; };
         bpm.onValueChange = [this] { e.fallbackBpm = (float) bpm.getValue(); };
         master.onValueChange = [this] { e.masterGain = (float) master.getValue(); };
         gtr.onValueChange = [this] { e.guitarGain = (float) gtr.getValue(); };
-        addBtn.onClick = [this] { auto c = e.getChairs(); if (c.size() < (size_t) MaxChairs) { c.push_back ({ ChairType::Keys, 0, 0.7f }); e.setChairs (c); rebuild(); } };
+        band.onValueChange = [this] { e.bandGain = (float) band.getValue(); };
+        mix.onValueChange = [this] { e.inputBandMix = (float) mix.getValue(); };
+        human.setRange (0, 2, 0.01); human.setDoubleClickReturnValue (true, 1.0); human.setTextValueSuffix ("x");
+        human.setTooltip ("Human timing amount: 0 = metronome-tight, 1 = authored feel, 2 = loose. Correlated drift + per-instrument offsets, not white noise.");
+        swing.setRange (0, 2, 0.01); swing.setDoubleClickReturnValue (true, 1.0); swing.setTextValueSuffix ("x");
+        swing.setTooltip ("Swing amount vs the style's authored swing: 0 = straight, 1 = style, 2 = double.");
+        lay.setRange (-10, 20, 0.5); lay.setDoubleClickReturnValue (true, 0.0); lay.setTextValueSuffix (" ms");
+        lay.setTooltip ("Layback: pushes snare/bass/keys behind the kick/hat grid (ms). Negative = ahead of the beat.");
+        for (auto* sl : { &human, &swing, &lay }) sl->setTextBoxStyle (juce::Slider::TextBoxRight, false, 72, 22);
+        human.onValueChange = [this] { e.humanize = (float) human.getValue(); };
+        swing.onValueChange = [this] { e.swingScale = (float) swing.getValue(); };
+        lay.onValueChange = [this] { e.laybackMs = (float) lay.getValue(); };
+        addBtn.onClick = [this] { auto c = e.getChairs(); if (c.size() < (size_t) MaxChairs) {
+            for (int t = 0; t < (int) ChairType::Num; ++t)
+                if (std::none_of (c.begin(), c.end(), [t] (const ChairSpec& o) { return (int) o.type == t; })) { c.push_back ({ (ChairType) t, 0, 0.7f }); break; }
+            e.setChairs (c); rebuild(); } };
+        autoLevelBtn.setTooltip ("Slow gain rider: eases the whole band toward your guitar's loudness (a touch under it), "
+                                 "bounded and frozen in silence. Band level and Mix still set the centre. Off = manual only.");
+        autoLevelBtn.onClick = [this] { e.autoLevel = autoLevelBtn.getToggleState(); };
+        styleLabel (autoLevelReadout, 13, textDim);
         syncFromEngine();
     }
+    void refreshDrummer() {
+        int idx = 0; for (int i = 0; i < (int) drummerPresets().size(); ++i) if (e.drummerId == drummerPresets()[(size_t) i].id) idx = i;
+        drummer.setSelectedId (idx + 1, juce::dontSendNotification);
+        drummerInfo.setText (drummerPresets()[(size_t) idx].blurb, juce::dontSendNotification);
+    }
     void syncFromEngine() {
+        refreshDrummer();
         style.setSelectedId (e.style.load() + 1, juce::dontSendNotification); bpm.setValue (e.fallbackBpm.load(), juce::dontSendNotification);
         hold.setValue (e.holdBars.load(), juce::dontSendNotification);
-        master.setValue (e.masterGain.load(), juce::dontSendNotification); gtr.setValue (e.guitarGain.load(), juce::dontSendNotification); rebuild();
+        master.setValue (e.masterGain.load(), juce::dontSendNotification); gtr.setValue (e.guitarGain.load(), juce::dontSendNotification);
+        band.setValue (e.bandGain.load(), juce::dontSendNotification); mix.setValue (e.inputBandMix.load(), juce::dontSendNotification); band.updateText(); mix.updateText();
+        autoLevelBtn.setToggleState (e.autoLevel.load(), juce::dontSendNotification);
+        human.setValue (e.humanize.load(), juce::dontSendNotification); swing.setValue (e.swingScale.load(), juce::dontSendNotification);
+        lay.setValue (e.laybackMs.load(), juce::dontSendNotification); rebuild();
     }
     /** Rebuild after the current click handler returns (the clicked card is deleted by rebuild()). A plain member
         function, not a SafePointer built inside a nested lambda capture: MSVC /W4 rejected that pattern. */
@@ -341,15 +572,22 @@ struct BandPage : Content {
         juce::Component::SafePointer<juce::Component> sp (this);
         juce::MessageManager::callAsync ([sp] { if (auto* p = dynamic_cast<BandPage*> (sp.getComponent())) p->rebuild(); });
     }
+    void tick() override {
+        const float tr = e.autoLevelTrim.load();
+        autoLevelReadout.setText (e.autoLevel.load() ? "trim " + juce::String (20.0 * std::log10 (juce::jmax (0.01f, tr)), 1) + " dB" : juce::String(),
+                                  juce::dontSendNotification);
+    }
     void rebuild() {
         cards.clear(); auto specs = e.getChairs();
         for (int i = 0; i < (int) specs.size(); ++i) {
             auto* c = cards.add (new Card()); addAndMakeVisible (c); const auto& s = specs[(size_t) i];
             c->title.setText ("Chair " + juce::String (i + 1), juce::dontSendNotification);
-            c->type.setSelectedId ((int) s.type + 1, juce::dontSendNotification); c->role.setSelectedId (s.role + 1, juce::dontSendNotification);
+            c->type.setSelectedId ((int) s.type + 1, juce::dontSendNotification);
+            c->role.clear (juce::dontSendNotification); c->role.addItemList (chairRoleNamesFor (s.type), 1);
+            c->role.setSelectedId (s.role + 1, juce::dontSendNotification);
             c->gain.setValue (s.gain, juce::dontSendNotification); c->mute.setToggleState (s.mute, juce::dontSendNotification); c->solo.setToggleState (s.solo, juce::dontSendNotification);
             auto edit = [this, i] (std::function<void (ChairSpec&)> f) { auto v = e.getChairs(); if (i < (int) v.size()) { f (v[(size_t) i]); e.setChairs (v); } };
-            c->type.onChange = [edit, c] { edit ([c] (ChairSpec& cs) { cs.type = (ChairType) (c->type.getSelectedId() - 1); }); };
+            c->type.onChange = [this, edit, c] { edit ([c] (ChairSpec& cs) { cs.type = (ChairType) (c->type.getSelectedId() - 1); }); requestRebuild(); };
             c->role.onChange = [edit, c] { edit ([c] (ChairSpec& cs) { cs.role = c->role.getSelectedId() - 1; }); };
             c->gain.onValueChange = [this, i, c] { e.setChairGain (i, (float) c->gain.getValue()); };
             c->mute.onClick = [this, i, c] { e.setChairMute (i, c->mute.getToggleState()); };
@@ -363,12 +601,23 @@ struct BandPage : Content {
     void resized() override {
         auto r = getLocalBounds().reduced (16);
         auto row = r.removeFromTop (30);
-        styleL.setBounds (row.removeFromLeft (44)); style.setBounds (row.removeFromLeft (120)); row.removeFromLeft (20);
-        bpmL.setBounds (row.removeFromLeft (104)); bpm.setBounds (row.removeFromLeft (230)); row.removeFromLeft (20);
-        masterL.setBounds (row.removeFromLeft (56)); master.setBounds (row.removeFromLeft (190)); row.removeFromLeft (20);
-        gtrL.setBounds (row.removeFromLeft (80)); gtr.setBounds (row.removeFromLeft (190));
+        styleL.setBounds (row.removeFromLeft (44)); style.setBounds (row.removeFromLeft (110)); row.removeFromLeft (14);
+        bpmL.setBounds (row.removeFromLeft (96)); bpm.setBounds (row.removeFromLeft (170)); row.removeFromLeft (14);
+        bandL.setBounds (row.removeFromLeft (74)); band.setBounds (row.removeFromLeft (170)); row.removeFromLeft (14);
+        masterL.setBounds (row.removeFromLeft (56)); master.setBounds (row.removeFromLeft (150)); row.removeFromLeft (14);
+        gtrL.setBounds (row.removeFromLeft (80)); gtr.setBounds (row.removeFromLeft (150));
         r.removeFromTop (6); row = r.removeFromTop (30);
         holdL.setBounds (row.removeFromLeft (200)); hold.setBounds (row.removeFromLeft (230)); row.removeFromLeft (12); holdHelp.setBounds (row.removeFromLeft (520));
+        r.removeFromTop (6); row = r.removeFromTop (30);
+        mixL.setBounds (row.removeFromLeft (150)); mix.setBounds (row.removeFromLeft (420)); row.removeFromLeft (18);
+        autoLevelBtn.setBounds (row.removeFromLeft (220)); autoLevelReadout.setBounds (row.removeFromLeft (110));
+        r.removeFromTop (6); row = r.removeFromTop (30);
+        humanL.setBounds (row.removeFromLeft (80)); human.setBounds (row.removeFromLeft (260)); row.removeFromLeft (14);
+        swingL.setBounds (row.removeFromLeft (52)); swing.setBounds (row.removeFromLeft (260)); row.removeFromLeft (14);
+        layL.setBounds (row.removeFromLeft (66)); lay.setBounds (row.removeFromLeft (260));
+        r.removeFromTop (6); row = r.removeFromTop (30);
+        drummerL.setBounds (row.removeFromLeft (80)); drummer.setBounds (row.removeFromLeft (260)); row.removeFromLeft (14);
+        drummerInfo.setBounds (row);
         r.removeFromTop (12);
         const int cw = 290, ch = 196, gap = 14; const int perRow = juce::jmax (1, (r.getWidth() + gap) / (cw + gap));
         for (int i = 0; i <= cards.size(); ++i) {
@@ -382,49 +631,33 @@ struct BandPage : Content {
 // ================================================================================================ Inserts
 struct InsertsPage : Content {
     AudioEngine& e; PluginLibrary& lib;
-    PluginSlotsPanel slots; juce::TextButton scan { "Plug-ins..." }; juce::ToggleButton drive { "Metal drive (distortion)" }; juce::Label help, help2, latency;
-    juce::Slider dGain, dTone, dLevel; juce::Label dGainL { {}, "Gain" }, dToneL { {}, "Tone" }, dLevelL { {}, "Level" };
+    PluginSlotsPanel slots; juce::TextButton scan { "Plug-ins..." }; juce::Label help, help2, latency;
     std::function<void()> onChanged;
     InsertsPage (AudioEngine& en, PluginLibrary& l) : e (en), lib (l), slots (en.plugins) {
-        for (auto* c : std::initializer_list<juce::Component*> { &slots, &scan, &drive, &help, &help2, &latency, &dGain, &dTone, &dLevel, &dGainL, &dToneL, &dLevelL }) addAndMakeVisible (c);
-        drive.setToggleState (e.placeholderDrive.load(), juce::dontSendNotification);
-        drive.setTooltip ("Tight metal distortion ahead of the inserts (input high-pass, 8x oversampled asymmetric clipper, post EQ, cab-style low-pass).\n"
-                          "Off = clean guitar (the default); leave it off if you load an amp sim in the inserts.");
-        drive.onClick = [this] { e.placeholderDrive = drive.getToggleState(); updateDriveEnables(); };
-        auto knob = [this] (juce::Slider& k, juce::Label& lab, std::atomic<float>& target, const juce::String& tip) {
-            k.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag); k.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-            k.setRange (0.0, 1.0, 0.01); k.setValue (target.load(), juce::dontSendNotification); k.setDoubleClickReturnValue (true, 0.5);
-            k.setTooltip (tip); k.onValueChange = [&k, &target] { target = (float) k.getValue(); };
-            styleLabel (lab, 13, textDim); lab.setJustificationType (juce::Justification::centred);
-        };
-        knob (dGain, dGainL, e.drive.gain, "Drive gain: how hard the guitar hits the clipper (+6..+48 dB). More gain also tightens the low end.");
-        knob (dTone, dToneL, e.drive.tone, "Tone: presence and cab brightness (dark ... bright)");
-        knob (dLevel, dLevelL, e.drive.level, "Output level of the drive (-24..+6 dB, loudness roughly matched across gain)");
-        updateDriveEnables();
+        for (auto* c : std::initializer_list<juce::Component*> { &slots, &scan, &help, &help2, &latency }) addAndMakeVisible (c);
         styleLabel (help, 14, textDim); styleLabel (help2, 14, textDim); styleLabel (latency, 15);
         help2.setJustificationType (juce::Justification::topLeft);
         help2.setText ("Inserts run inside the audio callback on the same samples (no extra buffer of delay); only a plug-in's own reported\n"
-                       "latency adds to what you hear. Recorded stems are delay-compensated: DI, band and mic are shifted to line up with GuitarFX.",
+                       "latency adds to what you hear. Guitar insert latency is compensated in the stems; a chair plug-in with latency delays only that chair.",
                        juce::dontSendNotification);
-        help.setText ("Four VST3 inserts on the input (after the optional metal drive - off by default - before the GuitarFX stem). The DI stem is always recorded dry.",
+        help.setText ("One VST3 insert per chair: Input = Shaun guitar, Insert 2..5 = the four chairs in order. Click a slot to load one, Edit opens its window, Bypass per insert. DI stem dry; chair stems include their insert.",
                       juce::dontSendNotification);
         scan.onClick = [this] { lib.showScanner(); };
+        slots.onScanRequested = [this] { lib.showScanner(); };
         slots.refresh();
     }
     void resized() override {
         auto r = getLocalBounds().reduced (16);
-        auto row = r.removeFromTop (32); scan.setBounds (row.removeFromLeft (140)); row.removeFromLeft (16); drive.setBounds (row.removeFromLeft (250)); row.removeFromLeft (16); latency.setBounds (row);
-        r.removeFromTop (4);
-        auto knobs = r.removeFromTop (74).withTrimmedLeft (156);
-        for (auto [k, lab] : { std::pair<juce::Slider*, juce::Label*> { &dGain, &dGainL }, { &dTone, &dToneL }, { &dLevel, &dLevelL } }) {
-            auto cell = knobs.removeFromLeft (76); lab->setBounds (cell.removeFromBottom (18)); k->setBounds (cell.withSizeKeepingCentre (56, 56)); }
+        auto row = r.removeFromTop (32); scan.setBounds (row.removeFromLeft (140)); row.removeFromLeft (16); latency.setBounds (row);
         r.removeFromTop (8); help.setBounds (r.removeFromTop (24)); r.removeFromTop (8);
-        slots.setBounds (r.removeFromTop (4 * 30 + 8).removeFromLeft (720));
+        slots.setBounds (r.removeFromTop (PluginChain::NumSlots * 30 + 8).removeFromLeft (820));
         r.removeFromTop (8); help2.setBounds (r.removeFromTop (40).removeFromLeft (900));
     }
-    void updateDriveEnables() { const bool on = drive.getToggleState(); for (auto* c : std::initializer_list<juce::Component*> { &dGain, &dTone, &dLevel, &dGainL, &dToneL, &dLevelL }) c->setEnabled (on); }
     void paint (juce::Graphics& g) override { g.fillAll (bg); }
     void tick() override {
+        juce::StringArray targets { "Input" };
+        for (auto& c : e.getChairs()) targets.add (chairTypeNames()[(int) c.type]);
+        slots.setTargetNames (targets);
         const int lat = e.plugins.getTotalLatencySamples(); const double sr = e.getSampleRate();
         juce::String t; t << "Insert latency: " << lat << " smp (" << juce::String (1000.0 * lat / sr, 1) << " ms, compensated in the stems)  |";
         for (int i = 0; i < PluginChain::NumSlots; ++i) {
@@ -766,10 +999,10 @@ MainComponent::MainComponent (bool openAudio) : audioOpen (openAudio)
     auto add = [this] (const juce::String& name, Content* c, int mw, int mh) {
         auto* p = pages.add (new Page (std::unique_ptr<Content> (c), mw, mh)); tabs.addTab (name, panel, p, false); };
     auto* jam = new JamPage (*this, engine); onStartStop = [jam] { jam->startStop(); };
-    add ("Jam", jam, 1200, 600);
+    add ("Jam", jam, 1200, 900);
     setWantsKeyboardFocus (true);
-    add ("Band", new BandPage (*this, engine), 1200, 560);
-    auto* ins = new InsertsPage (engine, pluginLibrary); add ("Inserts", ins, 800, 340);
+    add ("Band", new BandPage (*this, engine), 1200, 632);
+    auto* ins = new InsertsPage (engine, pluginLibrary); add ("Inserts", ins, 880, 540);
     add ("Audio", new AudioPage (*this), 1150, 690);
     add ("Get more sounds", new SoundsPage (engine), 1200, 600);
     add ("About", new AboutPage (*this, donateUrl), 900, 640);
@@ -780,7 +1013,7 @@ MainComponent::MainComponent (bool openAudio) : audioOpen (openAudio)
         deviceManager.addAudioCallback (&engine);
         if (savedSession != nullptr)
             if (auto* pc = savedSession->getChildByName ("PluginChain")) {
-                juce::StringArray errs; engine.plugins.restoreFromXml (*pc, errs);
+                juce::StringArray errs; engine.plugins.restoreFromXml (*pc, errs, pluginSlotMap);
                 if (! errs.isEmpty()) juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Some plug-ins failed to load", errs.joinIntoString ("\n"));
             }
         ins->slots.refresh();
@@ -1408,11 +1641,21 @@ void MainComponent::loadSession()
     engine.startMode = x.getStringAttribute ("startMode", "play") == "button" ? 1 : 0; engine.countInClick = x.getBoolAttribute ("countInClick", true);
     engine.monitorGuitar = x.getBoolAttribute ("monitor", true);
     engine.guitarGain = (float) x.getDoubleAttribute ("inputGain", 1.0);
-    engine.placeholderDrive = x.getBoolAttribute ("placeholderDrive", false);
-    engine.drive.gain = (float) juce::jlimit (0.0, 1.0, x.getDoubleAttribute ("driveGain", 0.6));
-    engine.drive.tone = (float) juce::jlimit (0.0, 1.0, x.getDoubleAttribute ("driveTone", 0.5));
-    engine.drive.level = (float) juce::jlimit (0.0, 1.0, x.getDoubleAttribute ("driveLevel", 0.5));
     engine.masterGain = (float) x.getDoubleAttribute ("masterGain", 0.8);
+    engine.bandGain = (float) juce::jlimit (0.0, 5.0, x.getDoubleAttribute ("bandGain", 2.5));
+    if (x.getIntAttribute ("bandGainVersion", 0) < 2) engine.bandGain = juce::jmax (engine.bandGain.load(), 2.5f);   // one-time lift: +4 dB default was still under the guitar
+    engine.inputBandMix = (float) juce::jlimit (-1.0, 1.0, x.getDoubleAttribute ("inputBandMix", 0.0));
+    engine.autoLevel = x.getBoolAttribute ("autoLevel", false);
+    engine.humanize = (float) juce::jlimit (0.0, 2.0, x.getDoubleAttribute ("humanize", 1.0));
+    engine.swingScale = (float) juce::jlimit (0.0, 2.0, x.getDoubleAttribute ("swingScale", 1.0));
+    engine.laybackMs = (float) juce::jlimit (-10.0, 20.0, x.getDoubleAttribute ("laybackMs", 0.0));
+    {   // named drummer: kit + personality from preset, saved style/humanize/swing/layback above win.
+        // No attribute (older session): infer from saved style so the kit matches the groove.
+        juce::String did = x.getStringAttribute ("drummer");
+        if (did.isEmpty()) did = engine.style.load() == 1 ? "funk" : engine.style.load() == 2 ? "blues"
+                               : engine.style.load() == 3 ? "ballad" : engine.style.load() == 4 ? "metal" : "vintage";
+        engine.setDrummer (did, false);
+    }
     uiScale = (float) x.getDoubleAttribute ("uiScale", 0);
     if (x.hasAttribute ("donateUrl")) donateUrl = x.getStringAttribute ("donateUrl");
     if (auto* l = x.getChildByName ("Latency")) { preferLowLatency = l->getBoolAttribute ("lowLatencyInput", true); trimMs = (float) juce::jlimit (-50.0, 50.0, l->getDoubleAttribute ("trimMs", 0)); }
@@ -1422,12 +1665,60 @@ void MainComponent::loadSession()
     }
     if (auto* cs = x.getChildByName ("Chairs")) {
         std::vector<ChairSpec> v; const auto names = chairTypeNames();
+        pluginSlotMap = { 0 };   // Input insert always stays Input; chair slots remapped by saved chair order
         for (auto* c : cs->getChildWithTagNameIterator ("Chair")) {
-            const int t = names.indexOf (c->getStringAttribute ("type")); if (t < 0) continue;
-            v.push_back ({ (ChairType) t, juce::jlimit (0, 3, c->getIntAttribute ("role")), (float) c->getDoubleAttribute ("gain", 0.8),
-                           c->getBoolAttribute ("mute"), c->getBoolAttribute ("solo") });
+            const int t = names.indexOf (c->getStringAttribute ("type"));   // Synth/DJ/Organ/Pad/Strings/Sampler/Rhythm Guitar dropped
+            if (t < 0) { pluginSlotMap.push_back (-1); continue; }
+            ChairSpec spec { (ChairType) t, juce::jlimit (0, 3, c->getIntAttribute ("role")),
+                             (float) c->getDoubleAttribute ("gain", 0.8), c->getBoolAttribute ("mute"), c->getBoolAttribute ("solo") };
+            auto dup = std::find_if (v.begin(), v.end(), [&] (const ChairSpec& o) { return o.type == spec.type; });
+            if (dup != v.end()) { dup->gain = juce::jmax (dup->gain, spec.gain); dup->mute = dup->mute && spec.mute;
+                                  pluginSlotMap.push_back (1 + (int) (dup - v.begin())); }
+            else if (v.size() < (size_t) MaxChairs) { pluginSlotMap.push_back (1 + (int) v.size()); v.push_back (spec); }
+            else pluginSlotMap.push_back (-1);
         }
-        if (! v.empty()) engine.setChairs (v);
+        // Seat missing chairs of the four-chair lineup (appended, kept chairs keep insert slots):
+        // a Drums+DJ session must not come back as muted drums alone.
+        const ChairSpec defaults[MaxChairs] = { { ChairType::Drums, 0, 0.9f }, { ChairType::Bass, 0, 0.95f },
+                                                { ChairType::Keys, 0, 0.6f }, { ChairType::Percussion, 0, 0.5f } };
+        for (auto& d : defaults)
+            if (std::none_of (v.begin(), v.end(), [&] (const ChairSpec& o) { return o.type == d.type; })) v.push_back (d);
+        engine.setChairs (v);
+    }
+    if (auto* md = x.getChildByName ("MidiArrangement")) {
+        engine.midiSettings.mode = (MidiMode) juce::jlimit (0, 2, md->getIntAttribute ("mode", 0));
+        engine.midiSettings.loop = md->getBoolAttribute ("loop", false);
+        engine.midiSettings.countIn = md->getBoolAttribute ("countIn", true);
+        engine.midiSettings.tempoScale = juce::jlimit (0.5, 1.5, md->getDoubleAttribute ("tempoScale", 1.0));
+        engine.midiSettings.transpose = juce::jlimit (-12, 12, md->getIntAttribute ("transpose", 0));
+        auto src = juce::StringArray::fromTokens (md->getStringAttribute ("chairSources"), ",", "");
+        const int mapVer = md->getIntAttribute ("chairMapVersion", 0);
+        static const int idx8[MaxChairs] = { 0, 1, 2, 6 };   // Drums Bass Keys Organ Gtr Pad Perc DJ
+        static const int idx6[MaxChairs] = { 0, 1, 2, 4 };   // Drums Bass Keys Synth Perc DJ
+        const int* oldIdx = (mapVer < 2 && src.size() >= 8) ? idx8 : (mapVer < 3 && src.size() >= 6) ? idx6 : nullptr;
+        for (int i = 0; i < MaxChairs; ++i) { const int j = oldIdx != nullptr ? oldIdx[i] : i;
+            if (j < src.size()) engine.midiSettings.chairSource[(size_t) i] = (ChairSource) juce::jlimit (0, 2, src[j].getIntValue()); }
+        const auto path = md->getStringAttribute ("path");
+        if (path.isNotEmpty() && juce::File (path).existsAsFile() && engine.loadMidiFile (juce::File (path))) {
+            int i = 0;
+            for (auto* te : md->getChildWithTagNameIterator ("Track")) {
+                if (i < (int) engine.midiSettings.tracks.size()) {
+                    auto& ts = engine.midiSettings.tracks[(size_t) i];
+                    { int savedChair = te->getIntAttribute ("chair", ts.chair);
+                      const int ver = md->getIntAttribute ("chairMapVersion", 0);
+                      if (ver < 2) { const int oldToNew[8] = { 0, 1, 2, -1, -1, -1, 3, -1 };   // 8-chair ints
+                          savedChair = savedChair >= 0 && savedChair < 8 ? oldToNew[savedChair] : -1; }
+                      else if (ver < 3) { const int oldToNew[6] = { 0, 1, 2, -1, 3, -1 };      // six-chair ints
+                          savedChair = savedChair >= 0 && savedChair < 6 ? oldToNew[savedChair] : -1; }
+                      ts.chair = juce::jlimit (-1, MaxChairs - 1, savedChair); }
+                    ts.mute = te->getBoolAttribute ("mute", false); ts.solo = te->getBoolAttribute ("solo", false);
+                    ts.gain = (float) juce::jlimit (0.0, 1.5, te->getDoubleAttribute ("gain", 1.0));
+                    ts.transpose = juce::jlimit (-12, 12, te->getIntAttribute ("transpose", 0));
+                }
+                ++i;
+            }
+            engine.submitMidiSettings();
+        }
     }
 }
 
@@ -1440,9 +1731,8 @@ void MainComponent::saveSession()
     root.setAttribute ("strangle", engine.strangle.load()); root.setAttribute ("muteBassChair", engine.muteBassChair.load()); root.setAttribute ("bassGiveWay", engine.bassGiveWay.load());
     root.setAttribute ("style", styleNames[engine.style.load()]); root.setAttribute ("fallbackBpm", engine.fallbackBpm.load()); root.setAttribute ("holdBars", engine.holdBars.load());
     root.setAttribute ("startMode", engine.startMode.load() == 1 ? "button" : "play"); root.setAttribute ("countInClick", engine.countInClick.load());
-    root.setAttribute ("monitor", engine.monitorGuitar.load()); root.setAttribute ("inputGain", engine.guitarGain.load()); root.setAttribute ("placeholderDrive", engine.placeholderDrive.load());
-    root.setAttribute ("driveGain", engine.drive.gain.load()); root.setAttribute ("driveTone", engine.drive.tone.load()); root.setAttribute ("driveLevel", engine.drive.level.load());
-    root.setAttribute ("masterGain", engine.masterGain.load()); root.setAttribute ("uiScale", uiScale); root.setAttribute ("donateUrl", donateUrl);
+    root.setAttribute ("monitor", engine.monitorGuitar.load()); root.setAttribute ("inputGain", engine.guitarGain.load());
+    root.setAttribute ("masterGain", engine.masterGain.load()); root.setAttribute ("bandGain", engine.bandGain.load()); root.setAttribute ("bandGainVersion", 2); root.setAttribute ("inputBandMix", engine.inputBandMix.load()); root.setAttribute ("autoLevel", engine.autoLevel.load()); root.setAttribute ("humanize", engine.humanize.load()); root.setAttribute ("swingScale", engine.swingScale.load()); root.setAttribute ("laybackMs", engine.laybackMs.load()); root.setAttribute ("drummer", engine.drummerId); root.setAttribute ("uiScale", uiScale); root.setAttribute ("donateUrl", donateUrl);
     root.setAttribute ("skin", skin == 1 ? "page" : "default");
     auto* cs = root.createNewChildElement ("Chairs");
     for (auto& c : engine.getChairs()) { auto* e = cs->createNewChildElement ("Chair");
@@ -1453,6 +1743,16 @@ void MainComponent::saveSession()
     { auto* si = root.createNewChildElement ("SplitInput"); si->setAttribute ("type", splitType); si->setAttribute ("device", splitDevice); si->setAttribute ("version", 2); }
     { auto* l = root.createNewChildElement ("Latency"); l->setAttribute ("lowLatencyInput", preferLowLatency); l->setAttribute ("trimMs", trimMs); }
     { auto* mc = root.createNewChildElement ("Mic"); mc->setAttribute ("device", micDevice); mc->setAttribute ("gain", engine.micGain.load()); mc->setAttribute ("monitor", engine.micMonitor.load()); }
+    { auto* md = root.createNewChildElement ("MidiArrangement");
+      md->setAttribute ("path", engine.midiSong ? engine.midiSong->path : juce::String());
+      md->setAttribute ("mode", (int) engine.midiSettings.mode);
+      md->setAttribute ("loop", engine.midiSettings.loop); md->setAttribute ("countIn", engine.midiSettings.countIn);
+      md->setAttribute ("tempoScale", engine.midiSettings.tempoScale); md->setAttribute ("transpose", engine.midiSettings.transpose);
+      juce::String src; for (int i = 0; i < MaxChairs; ++i) src << (int) engine.midiSettings.chairSource[(size_t) i] << (i < MaxChairs - 1 ? "," : "");
+      md->setAttribute ("chairSources", src); md->setAttribute ("chairMapVersion", 3);
+      for (auto& ts : engine.midiSettings.tracks) { auto* te = md->createNewChildElement ("Track");
+          te->setAttribute ("chair", ts.chair); te->setAttribute ("mute", ts.mute); te->setAttribute ("solo", ts.solo);
+          te->setAttribute ("gain", ts.gain); te->setAttribute ("transpose", ts.transpose); } }
     root.addChildElement (engine.plugins.createStateXml().release());
     settingsFile().getParentDirectory().createDirectory();
     root.writeTo (settingsFile());
