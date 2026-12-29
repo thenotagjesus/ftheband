@@ -9,13 +9,19 @@
 
 namespace sj {
 
-/** Tempo/phase from strums. Count-in: the first 4 evenly spaced onsets set BPM and the downbeat phase.
-    Afterwards onsets close to a predicted beat nudge phase (10%) and tempo (bounded ±4%). */
+/** Tempo/phase from strums. Count-in: the first 4 evenly spaced onsets set BPM and downbeat phase.
+    Afterwards a PLL-style follower tracks push/drag: onsets near a beat (strong) or half-beat (weak,
+    for eighth-note strumming) update phase and an interval-based tempo estimate. Deadband + Gaussian
+    proximity weighting + per-onset clamp stop syncopation/noise lurching the band; there is no fixed
+    +/-4% cage around the count-in tempo any more, so a real ramp is followed. */
 class BeatTracker {
 public:
     double bpm = 0; int64_t beatPhase = 0; bool locked = false; double sr = 48000;
+    double confidence = 0;          // 0..1, rises with consistent on-grid onsets, decays on gaps/off-grid
+    double phaseErrMs = 0;          // last accepted onset error vs grid (+ = player late / dragging)
     void prepare (double s) { sr = s; reset(); }
-    void reset() { locked = false; bpm = 0; count.clear(); }
+    void reset() { locked = false; bpm = 0; baseBpm = 0; count.clear(); lastOnset = -1; lastGridPos = 0;
+                   anchor = 0; confidence = 0; phaseErrMs = 0; }
     /** Returns true when the count-in has just locked. */
     bool onOnset (int64_t t) {
         if (! locked) {
@@ -26,21 +32,54 @@ public:
                 const double dev = juce::jmax (std::abs (i1 - mean), std::abs (i2 - mean), std::abs (i3 - mean));
                 double b = 60.0 * sr / mean;
                 if (b > 160.0 && b * 0.5 >= 50.0) b *= 0.5;   // four even 8th-note strums: count quarters (phase stays on a beat)
-                if (dev < 0.08 * mean && b >= 50 && b <= 220 && 60.0 * sr / mean <= 440) { bpm = b; baseBpm = b; beatPhase = count[3]; locked = true; return true; }
+                if (dev < 0.08 * mean && b >= 50 && b <= 220 && 60.0 * sr / mean <= 440) {
+                    bpm = b; baseBpm = b; anchor = (double) count[3]; beatPhase = count[3]; locked = true;
+                    lastOnset = t; lastGridPos = 0; confidence = 0.6; return true; }
             }
             return false;
         }
-        const double period = 60.0 * sr / bpm;
-        const double k = std::round ((double) (t - beatPhase) / period);
-        const double err = (double) (t - beatPhase) - k * period;
-        if (std::abs (err) < 0.12 * period) {      // only on-beat strums steer
-            beatPhase += (int64_t) (0.1 * err);
-            bpm = juce::jlimit (baseBpm * 0.96, baseBpm * 1.04, bpm * (1.0 + 0.02 * err / period));
+        const double period = 60.0 * sr / bpm;                    // samples per beat
+        const double pos = ((double) t - anchor) / period;        // onset position in beats
+        const double grid = std::round (pos * 2.0) / 2.0;        // nearest beat or half-beat
+        const double errBeats = pos - grid;
+        const bool onBeat = std::abs (grid - std::round (grid)) < 0.01;
+        const double tol = onBeat ? 0.20 : 0.13;                  // syncopated 16ths mostly rejected
+        if (std::abs (errBeats) > tol) { confidence *= 0.92; return false; }
+        const double w = std::exp (-0.5 * std::pow (errBeats / (onBeat ? 0.14 : 0.09), 2.0))
+                       * (onBeat ? 1.0 : 0.45);
+        phaseErrMs = errBeats * period / sr * 1000.0;
+        // Phase: ease the anchor toward the player (never jump). Deadband ~4 ms.
+        if (std::abs (phaseErrMs) > 4.0)
+            anchor += (onBeat ? 0.22 : 0.10) * w * errBeats * period;
+        // Tempo: interval since last accepted onset / grid beats travelled = instantaneous period.
+        if (lastOnset >= 0) {
+            const double gapBeats = ((double) (t - lastOnset)) / period;
+            // Interval beats from elapsed time rounded to half-beats, NOT grid travel: when the
+            // tracker lags a ramp, grid travel rounds to 0.5 and would halve the estimate.
+            const double beats = std::round (gapBeats * 2.0) / 2.0;
+            if (beats >= 0.5 && beats <= 8.0 && gapBeats <= 9.0) {
+                const double instBpm = 60.0 * sr * beats / (double) (t - lastOnset);
+                const double ratio = instBpm / bpm;
+                if (ratio > 0.72 && ratio < 1.38) {               // reject octave/garbage intervals
+                    const double dead = 0.003;                    // 0.3% hysteresis
+                    if (std::abs (std::log (ratio)) > dead) {
+                        double step = 0.65 * w * std::log (ratio) - 0.05 * w * errBeats; // log-domain smoothing
+                        step = juce::jlimit (-0.015, 0.015, step); // max ~1.5% per onset: no lurch
+                        bpm = juce::jlimit (40.0, 240.0, bpm * std::exp (step));
+                    }
+                    confidence = juce::jmin (1.0, confidence + 0.08 * w);
+                } else confidence *= 0.94;
+            } else if (gapBeats > 9.0) confidence *= 0.7;         // long silence: hold tempo, trust less
         }
+        lastOnset = t; lastGridPos = grid;
+        // Re-anchor occasionally so anchor/pos stay numerically small and beatPhase is a recent beat.
+        if (pos > 64.0) { const double shift = std::floor (pos / 4.0) * 4.0; anchor += shift * period; lastGridPos -= shift; }
+        beatPhase = (int64_t) std::llround (anchor);
         return false;
     }
 private:
     std::vector<int64_t> count; double baseBpm = 0;
+    double anchor = 0, lastGridPos = 0; int64_t lastOnset = -1;
 };
 /** Real-time player follower: onsets, harmonic-weighted multi-pitch chroma, bass note, chord templates with
     hysteresis smoothing, slow key estimate and intensity. Not real-time safe (FFTs): run it on an analysis thread,

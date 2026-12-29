@@ -37,6 +37,7 @@ struct ChairSpec { ChairType type = ChairType::Drums; int role = 0; float gain =
 struct EngineStatus {
     ChordLabel chord; KeyEstimate key; std::array<float, 12> chroma {};
     double bpm = 0; bool beatLocked = false; int64_t beatPhase = 0; uint32_t lockGeneration = 0;
+    double tempoConfidence = 0, phaseErrMs = 0;
     bool countIn = true, silent = true; float intensity = 0, rmsDb = -100, gateDb = -50, floorDb = -100;
     int64_t lastOnset = -1000000, lastActive = -1000000; int onsetCount = 0; int bassMidi = -1;
     bool strangleDetected = false; float lowRatioDb = 0;
@@ -78,6 +79,10 @@ public:
         (RMS envelopes, ~1.5 s time constant, trim bounded 0.3x..3x, frozen while either side is silent).
         Band level + Mix still set the centre it rides around; stems get the same trim as the monitor. */
     std::atomic<bool> autoLevel { false };
+    /** Continuous tempo/phase following (on by default): after count-in lock the band eases BPM/phase
+        toward the player push/drag. Off = fixed count-in tempo. MIDI arrangement authority overrides. */
+    std::atomic<bool> followTempo { true };
+    std::atomic<float> followBpmNow { 0 }, followConfidence { 0 };  // UI readout
     std::atomic<float> humanize { 1.0f }, swingScale { 1.0f }, laybackMs { 0.0f };   // band human-timing controls
     /** Named drummer (message thread; persisted as session "drummer"). setDrummer(applyDefaults=true)
         is the UI pick: kit + personality + style/humanize/swing/layback defaults. applyDefaults=false

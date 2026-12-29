@@ -189,6 +189,20 @@ public:
         double bt = (double) t; while (bt < (double) clock) bt += beat; while (bt - beat >= (double) clock) bt -= beat;
         nextStepAt = bt; if (asDownbeat) step = ((step + 15) / 16) * 16;
     }
+    /** Continuous phase following: ease the step grid toward the player's beat anchor (sample time in
+        band clock) by at most maxShift samples this call. Beat boundaries are steps % 4 == 0; the next
+        step is step+1 at nextStepAt. Wrapped delta, so it never jumps a whole beat. */
+    void nudgePhaseTo (double anchorSample, double gain, double maxShift) {
+        if (state == Out || bpm <= 0) return;
+        const double beat = 4 * stepLen();
+        const int64_t nextStep = step + 1;
+        const int stepsToBeat = (int) ((4 - (nextStep % 4)) % 4);
+        const double gridBeat = nextStepAt + stepsToBeat * stepLen();
+        double delta = std::fmod (anchorSample - gridBeat, beat);
+        if (delta > beat / 2) delta -= beat; if (delta < -beat / 2) delta += beat;
+        if (std::abs (delta) < 0.002 * sr) return;               // ~2 ms deadband
+        nextStepAt += juce::jlimit (-maxShift, maxShift, gain * delta);
+    }
 
     /** outs[i] = mono buffer for chair i (numOuts >= numChairs()), cleared by the caller. */
     void process (const FollowerState& f, float* const* outs, int numOuts, int n) {

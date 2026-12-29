@@ -230,7 +230,14 @@ void AudioEngine::processChunk (const float* in, const float* mic, float* const*
                 band.bpm = s.bpm;
                 band.alignBeatTo (s.beatPhase - rtNow + (int64_t) std::llround (60.0 * sampleRate.load() / s.bpm), true);
             }
+        } else if (s.beatLocked && s.bpm > 0 && followTempo.load() && ! midiAuthority) {
+            // Continuous following: ease band BPM toward tracker (slew <= ~3%/s, no lurch) and
+            // nudge grid phase toward player anchor (<=0.15 ms per 512-sample block).
+            const double maxRatio = std::exp (0.03 * (double) n / sampleRate.load());
+            band.bpm = juce::jlimit (band.bpm / maxRatio, band.bpm * maxRatio, s.bpm);
+            band.nudgePhaseTo ((double) (s.beatPhase - rtNow), 0.02, 0.00015 * sampleRate.load());
         }
+        followBpmNow = (float) band.bpm; followConfidence = (float) s.tempoConfidence;
     } else { follower.silent = true; follower.countIn = true; }
     if (! s.beatLocked || s.session != sessionApplied) band.bpm = fallbackBpm.load();
     if (band.midiLoaded.load() && band.midiPlayingNow.load() && band.midiBpmNow.load() > 0) band.bpm = band.midiBpmNow.load();
@@ -363,6 +370,7 @@ void AudioEngine::run()
             auto& s = tb->back();
             s.chord = tracker.chord; s.key = tracker.key; s.chroma = tracker.chroma;
             s.bpm = tracker.beat.bpm; s.beatLocked = tracker.beat.locked; s.beatPhase = tracker.beat.beatPhase + trackerOffset; s.lockGeneration = lockGen;
+            s.tempoConfidence = tracker.beat.confidence; s.phaseErrMs = tracker.beat.phaseErrMs;
             s.countIn = ! tracking || tracker.countInActive(); s.silent = ! tracking || tracker.isSilent();
             s.intensity = tracker.intensity; s.rmsDb = tracker.rmsDb; s.gateDb = tracker.gate(); s.floorDb = tracker.noiseFloorDb;
             s.lastOnset = tracker.lastOnset + trackerOffset; s.lastActive = tracker.lastActive + trackerOffset; s.onsetCount = tracker.onsetCount; s.bassMidi = tracker.bassMidi;

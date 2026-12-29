@@ -12,6 +12,7 @@
 #include <atomic>
 
 #include "../Engine/DriftResampler.h"
+#include "../Engine/DeviceRepair.h"
 namespace sj {
 namespace {
 constexpr double SR = 48000.0;
@@ -820,6 +821,78 @@ int runChairTest() {
     return ok ? 0 : 1;
 }
 
+/** --device-test: stereo-output persistence repair (ASIO GX saved audioDeviceOutChans=0 -> silent device). */
+int runDeviceTest() {
+    bool ok = true;
+    auto xmlCase = [&] (const char* in, const char* want, bool wantChanged) {
+        juce::XmlElement dev ("DEVICESETUP"); dev.setAttribute ("audioDeviceOutChans", in);
+        const bool changed = devpolicy::repairSavedDeviceXml (dev);
+        const bool pass = changed == wantChanged && dev.getStringAttribute ("audioDeviceOutChans") == want;
+        out ("  saved OutChans " + juce::String (in) + " -> " + dev.getStringAttribute ("audioDeviceOutChans")
+             + (changed ? " (repaired)" : " (kept)") + (pass ? " ok" : " FAIL"));
+        ok &= pass;
+    };
+    xmlCase ("0", "3", true);    // the GX bug
+    xmlCase ("1", "3", true);    // mono only
+    xmlCase ("3", "3", false);   // stereo pair kept
+    xmlCase ("11", "11", false); // ASIO4ALL-style extra channel kept
+    auto setupCase = [&] (int mask, bool useDefault, int wantBits) {
+        juce::BigInteger chans; for (int i = 0; i < 8; ++i) if (mask & (1 << i)) chans.setBit (i);
+        bool useDef = useDefault;
+        devpolicy::ensureStereoOutputChannels (chans, useDef);
+        const bool pass = chans.countNumberOfSetBits() == wantBits && ! useDef && chans[0] && chans[1];
+        out ("  setup mask " + juce::String (mask) + " -> " + juce::String (chans.countNumberOfSetBits())
+             + " output chans" + (pass ? " ok" : " FAIL"));
+        ok &= pass;
+    };
+    setupCase (0, false, 2);
+    setupCase (1, false, 2);
+    setupCase (3, false, 2);
+    setupCase (11, false, 3);
+    out (ok ? "device-test PASS" : "device-test FAIL");
+    return ok ? 0 : 1;
+}
+
+/** --tempo-follow-test: BeatTracker on simulated strums: steady, ramp up, ramp down, eighth-note
+    strumming, syncopated noise onsets, silence gap. PASS if BPM tracks ramp without lurching. */
+int runTempoFollowTest() {
+    bool ok = true;
+    auto check = [&] (const juce::String& what, bool c) { out ((c ? "  ok   " : "  FAIL ") + what); ok &= c; };
+    auto run = [] (double startBpm, double endBpm, int beats, bool eighths, bool syncopation) {
+        BeatTracker bt; bt.prepare (SR);
+        double t = SR; double maxStep = 0, prev = 0;   // start at 1 s
+        for (int i = 0; i < 4; ++i) { bt.onOnset ((int64_t) t); t += 60.0 * SR / startBpm; }
+        prev = bt.bpm;
+        for (int beat = 0; beat < beats; ++beat) {
+            const double bpmNow = startBpm + (endBpm - startBpm) * beat / juce::jmax (1, beats - 1);
+            const double period = 60.0 * SR / bpmNow;
+            auto onset = [&] (double at) { bt.onOnset ((int64_t) at);
+                if (bt.bpm > 0 && prev > 0) maxStep = juce::jmax (maxStep, std::abs (std::log (bt.bpm / prev)));
+                prev = bt.bpm; };
+            onset (t);
+            if (eighths) onset (t + period / 2);
+            if (syncopation && beat % 3 == 1) bt.onOnset ((int64_t) (t + period * 0.75));  // off-grid noise
+            t += period;
+        }
+        return std::tuple<double,double,double> { bt.bpm, maxStep, bt.confidence };
+    };
+    auto [steady, steadyStep, steadyConf] = run (80, 80, 32, false, false);
+    out ("  steady 80 -> " + juce::String (steady, 2) + " conf " + juce::String (steadyConf, 2));
+    check ("steady tempo held", std::abs (steady - 80) < 1.0);
+    auto [up, upStep, upConf] = run (60, 90, 48, false, false);
+    out ("  ramp 60->90 -> " + juce::String (up, 2) + " maxStep% " + juce::String (upStep * 100, 2));
+    check ("ramp up followed (within 6 BPM of 90, past old +4% cage)", up > 84 && up < 96);
+    auto [down, downStep, downConf] = run (100, 70, 48, true, false);
+    out ("  ramp 100->70 eighths -> " + juce::String (down, 2));
+    check ("ramp down followed with eighth strums", down > 64 && down < 78);
+    auto [sync, syncStep, syncConf] = run (80, 80, 32, false, true);
+    out ("  syncopation steady 80 -> " + juce::String (sync, 2));
+    check ("syncopated onsets do not drag tempo", std::abs (sync - 80) < 3.0);
+    check ("no lurch: max per-onset step < 2.5%", juce::jmax (upStep, downStep) < 0.025);
+    out (ok ? "tempo-follow-test PASS" : "tempo-follow-test FAIL");
+    return ok ? 0 : 1;
+}
+
 int runCli (const juce::StringArray& args) {
     for (int i = 0; i < args.size(); ++i) {
         if (args[i] == "--instrument" && args.size() > i + 1) gInstrument = inputInstrumentFromId (args[i + 1]);
@@ -844,6 +917,8 @@ int runCli (const juce::StringArray& args) {
         if (args[i] == "--drummer-test") return runDrummerTest();
         if (args[i] == "--midi-test") return runMidiTest (args, i);
         if (args[i] == "--chair-test" || args[i] == "--chair-dj-test") return runChairTest();
+        if (args[i] == "--device-test") return runDeviceTest();
+        if (args[i] == "--tempo-follow-test") return runTempoFollowTest();
     }
     return -1;
 }

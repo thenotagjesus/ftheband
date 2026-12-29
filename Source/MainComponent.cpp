@@ -390,7 +390,7 @@ struct JamPage : Content {
         if (shownChord.valid()) { shape = noteName (fingeredPc (shownChord.root, t, c)); shape << chordSuffix (shownChord.type); }
         g.drawText ("Shape as fingered (" + tuningNames()[(int) t] + "): " + shape, a.removeFromTop (28), juce::Justification::left);
         g.drawText ("Key: " + juce::String (keyName (s.key)), a.removeFromTop (28), juce::Justification::left);
-        g.drawText ("Tempo: " + (s.beatLocked ? juce::String (s.bpm, 1) + " BPM (locked to count-in)" : juce::String (e.fallbackBpm.load(), 0) + " BPM (fallback, no count-in yet)"),
+        g.drawText ("Tempo: " + (s.beatLocked ? juce::String (s.bpm, 1) + (e.followTempo.load() ? " BPM (following you)" : " BPM (locked to count-in)") : juce::String (e.fallbackBpm.load(), 0) + " BPM (fallback, no count-in yet)"),
                     a.removeFromTop (28), juce::Justification::left);
         const auto ph = m.usePreview ? AudioEngine::Phase::Listening : e.phase();
         juce::String phase = ph == AudioEngine::Phase::Idle ? "Idle - press Start (Space)" : ph == AudioEngine::Phase::Learning ? "Learning noise - don't play"
@@ -485,6 +485,7 @@ struct BandPage : Content {
     juce::Label drummerL { {}, "Drummer" }, drummerInfo;
     juce::ComboBox drummer;
     juce::ToggleButton autoLevelBtn { "Auto-level band to guitar" }; juce::Label autoLevelReadout;
+    juce::ToggleButton followTempoBtn { "Follow my tempo" }; juce::Label followReadout;
     struct Card : juce::Component {
         juce::Label title; juce::ComboBox type, role; juce::Slider gain { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight };
         juce::ToggleButton mute { "Mute" }, solo { "Solo" }; juce::TextButton remove { "Remove" };
@@ -504,7 +505,7 @@ struct BandPage : Content {
     juce::OwnedArray<Card> cards;
 
     BandPage (MainComponent& mc, AudioEngine& en) : m (mc), e (en) {
-        for (auto* c : std::initializer_list<juce::Component*> { &styleL, &bpmL, &masterL, &gtrL, &bandL, &mixL, &style, &bpm, &master, &gtr, &band, &mix, &addBtn, &autoLevelBtn, &autoLevelReadout, &humanL, &swingL, &layL, &human, &swing, &lay, &drummerL, &drummer, &drummerInfo }) addAndMakeVisible (c);
+        for (auto* c : std::initializer_list<juce::Component*> { &styleL, &bpmL, &masterL, &gtrL, &bandL, &mixL, &style, &bpm, &master, &gtr, &band, &mix, &addBtn, &autoLevelBtn, &autoLevelReadout, &followTempoBtn, &followReadout, &humanL, &swingL, &layL, &human, &swing, &lay, &drummerL, &drummer, &drummerInfo }) addAndMakeVisible (c);
         for (auto* l : { &styleL, &bpmL, &masterL, &gtrL, &bandL, &mixL, &holdL, &humanL, &swingL, &layL, &drummerL }) styleLabel (*l, 14, textDim);
         styleLabel (drummerInfo, 13, textDim);
         styleLabel (holdHelp, 13, textDim);
@@ -549,6 +550,11 @@ struct BandPage : Content {
                                  "bounded and frozen in silence. Band level and Mix still set the centre. Off = manual only.");
         autoLevelBtn.onClick = [this] { e.autoLevel = autoLevelBtn.getToggleState(); };
         styleLabel (autoLevelReadout, 13, textDim);
+        followTempoBtn.setTooltip ("After the count-in, the band eases its tempo and beat phase toward your push/drag "
+                                   "instead of staying locked to the count-in tempo. Off = fixed tempo. "
+                                   "An imported MIDI arrangement still wins (file is authority).");
+        followTempoBtn.onClick = [this] { e.followTempo = followTempoBtn.getToggleState(); };
+        styleLabel (followReadout, 13, textDim);
         syncFromEngine();
     }
     void refreshDrummer() {
@@ -563,6 +569,7 @@ struct BandPage : Content {
         master.setValue (e.masterGain.load(), juce::dontSendNotification); gtr.setValue (e.guitarGain.load(), juce::dontSendNotification);
         band.setValue (e.bandGain.load(), juce::dontSendNotification); mix.setValue (e.inputBandMix.load(), juce::dontSendNotification); band.updateText(); mix.updateText();
         autoLevelBtn.setToggleState (e.autoLevel.load(), juce::dontSendNotification);
+        followTempoBtn.setToggleState (e.followTempo.load(), juce::dontSendNotification);
         human.setValue (e.humanize.load(), juce::dontSendNotification); swing.setValue (e.swingScale.load(), juce::dontSendNotification);
         lay.setValue (e.laybackMs.load(), juce::dontSendNotification); rebuild();
     }
@@ -576,6 +583,8 @@ struct BandPage : Content {
         const float tr = e.autoLevelTrim.load();
         autoLevelReadout.setText (e.autoLevel.load() ? "trim " + juce::String (20.0 * std::log10 (juce::jmax (0.01f, tr)), 1) + " dB" : juce::String(),
                                   juce::dontSendNotification);
+        followReadout.setText (e.followTempo.load() && e.followBpmNow.load() > 0
+            ? juce::String (e.followBpmNow.load(), 1) + " BPM" : juce::String(), juce::dontSendNotification);
     }
     void rebuild() {
         cards.clear(); auto specs = e.getChairs();
@@ -611,6 +620,7 @@ struct BandPage : Content {
         r.removeFromTop (6); row = r.removeFromTop (30);
         mixL.setBounds (row.removeFromLeft (150)); mix.setBounds (row.removeFromLeft (420)); row.removeFromLeft (18);
         autoLevelBtn.setBounds (row.removeFromLeft (220)); autoLevelReadout.setBounds (row.removeFromLeft (110));
+        followTempoBtn.setBounds (row.removeFromLeft (170)); followReadout.setBounds (row.removeFromLeft (90));
         r.removeFromTop (6); row = r.removeFromTop (30);
         humanL.setBounds (row.removeFromLeft (80)); human.setBounds (row.removeFromLeft (260)); row.removeFromLeft (14);
         swingL.setBounds (row.removeFromLeft (52)); swing.setBounds (row.removeFromLeft (260)); row.removeFromLeft (14);
@@ -1081,8 +1091,37 @@ void MainComponent::setupAudioDevices()
         if (si->getIntAttribute ("version", 1) >= 2) { splitType = si->getStringAttribute ("type"); splitDevice = si->getStringAttribute ("device"); }
         else { splitType = splitDevice = {}; }
     }
-    if (saved != nullptr && deviceManager.initialise (1, 2, saved, false).isEmpty() && deviceManager.getCurrentAudioDevice() != nullptr) {
+    if (saved != nullptr && sj::devpolicy::repairSavedDeviceXml (*saved))
+        logEvent ("output: saved setup had no stereo output channels enabled (audioDeviceOutChans) - repaired to channels 1+2");
+    bool savedOpened = false;
+    if (saved != nullptr) {
+        const auto initErr = deviceManager.initialise (1, 2, saved, false);
+        savedOpened = initErr.isEmpty() && deviceManager.getCurrentAudioDevice() != nullptr;
+        if (! savedOpened) {
+            logEvent ("saved device restore failed: " + (initErr.isEmpty() ? juce::String ("device did not open") : initErr)
+                      + " (type " + saved->getStringAttribute ("deviceType") + ", out " + saved->getStringAttribute ("audioOutputDeviceName") + ")");
+            // retry the SAME saved device explicitly (stereo out + input ch 1) before any fallback chain steals the session
+            const auto type = saved->getStringAttribute ("deviceType");
+            const auto out = saved->getStringAttribute ("audioOutputDeviceName");
+            const auto in = saved->getStringAttribute ("audioInputDeviceName", out);
+            if (type.isNotEmpty() && out.isNotEmpty()) {
+                // some ASIO drivers (Line 6 GX) refuse one rate/buffer combo with outputs enabled: ladder through sane ones
+                juce::String err;
+                for (auto [rate, buf] : { std::pair { 48000.0, 256 }, { 0.0, 0 }, { 44100.0, 256 }, { 48000.0, 512 }, { 48000.0, 128 } }) {
+                    err = sj::devpolicy::applySetup (deviceManager, type, out, in, rate, buf);
+                    savedOpened = err.isEmpty() && deviceManager.getCurrentAudioDevice() != nullptr;
+                    logEvent ("saved device retry " + juce::String (rate, 0) + " Hz / " + juce::String (buf) + " smp: "
+                              + (savedOpened ? "OPENED " + type + " " + out : "failed: " + err));
+                    if (savedOpened) break;
+                }
+            }
+        }
+    }
+    if (savedOpened) {
         auto cur = deviceManager.getAudioDeviceSetup(); bool change = false;
+        // a stereo app must never run with <2 output channels (ASIO GX saved 0: device opened, UI named the output, silence)
+        if (sj::devpolicy::ensureStereoOutputChannels (cur.outputChannels, cur.useDefaultOutputChannels)) { change = true;
+            logEvent ("output: enabled stereo output channels 1+2 of the selected device"); }
         // no split input: the guitar must come from the selected device itself (old split-era sessions saved 0 input channels)
         if (splitDevice.isEmpty() && cur.inputChannels.isZero()) {
             if (cur.inputDeviceName.isEmpty()) cur.inputDeviceName = cur.outputDeviceName;   // ASIO: one driver for in+out
@@ -1094,7 +1133,7 @@ void MainComponent::setupAudioDevices()
                 if (want > 0) { logEvent ("buffer: saved " + juce::String (d->getCurrentBufferSizeSamples()) + " smp is below 128 on ASIO4ALL; using " + juce::String (want));
                                 cur.bufferSize = want; change = true; } }
         if (change) { const auto err = deviceManager.setAudioDeviceSetup (cur, true); if (err.isNotEmpty()) logEvent ("device reopen failed: " + err); }
-        if (auto* d = deviceManager.getCurrentAudioDevice()) logEvent ("opened: " + d->getName() + " buffer " + juce::String (d->getCurrentBufferSizeSamples()) + " smp, input chans " + juce::String (d->getActiveInputChannels().countNumberOfSetBits()) + " of " + juce::String (d->getInputChannelNames().size()) + " offered by the driver");
+        if (auto* d = deviceManager.getCurrentAudioDevice()) logEvent ("opened: " + d->getName() + " buffer " + juce::String (d->getCurrentBufferSizeSamples()) + " smp, input chans " + juce::String (d->getActiveInputChannels().countNumberOfSetBits()) + " of " + juce::String (d->getInputChannelNames().size()) + " offered by the driver, output chans " + juce::String (d->getActiveOutputChannels().countNumberOfSetBits()) + " of " + juce::String (d->getOutputChannelNames().size()));
         if (splitDevice.isNotEmpty()) openSplitInput (splitType, splitDevice);
         if (micDevice.isNotEmpty()) openMicInput (micDevice);
         return;
@@ -1646,6 +1685,7 @@ void MainComponent::loadSession()
     if (x.getIntAttribute ("bandGainVersion", 0) < 2) engine.bandGain = juce::jmax (engine.bandGain.load(), 2.5f);   // one-time lift: +4 dB default was still under the guitar
     engine.inputBandMix = (float) juce::jlimit (-1.0, 1.0, x.getDoubleAttribute ("inputBandMix", 0.0));
     engine.autoLevel = x.getBoolAttribute ("autoLevel", false);
+    engine.followTempo = x.getBoolAttribute ("followTempo", true);
     engine.humanize = (float) juce::jlimit (0.0, 2.0, x.getDoubleAttribute ("humanize", 1.0));
     engine.swingScale = (float) juce::jlimit (0.0, 2.0, x.getDoubleAttribute ("swingScale", 1.0));
     engine.laybackMs = (float) juce::jlimit (-10.0, 20.0, x.getDoubleAttribute ("laybackMs", 0.0));
@@ -1732,7 +1772,7 @@ void MainComponent::saveSession()
     root.setAttribute ("style", styleNames[engine.style.load()]); root.setAttribute ("fallbackBpm", engine.fallbackBpm.load()); root.setAttribute ("holdBars", engine.holdBars.load());
     root.setAttribute ("startMode", engine.startMode.load() == 1 ? "button" : "play"); root.setAttribute ("countInClick", engine.countInClick.load());
     root.setAttribute ("monitor", engine.monitorGuitar.load()); root.setAttribute ("inputGain", engine.guitarGain.load());
-    root.setAttribute ("masterGain", engine.masterGain.load()); root.setAttribute ("bandGain", engine.bandGain.load()); root.setAttribute ("bandGainVersion", 2); root.setAttribute ("inputBandMix", engine.inputBandMix.load()); root.setAttribute ("autoLevel", engine.autoLevel.load()); root.setAttribute ("humanize", engine.humanize.load()); root.setAttribute ("swingScale", engine.swingScale.load()); root.setAttribute ("laybackMs", engine.laybackMs.load()); root.setAttribute ("drummer", engine.drummerId); root.setAttribute ("uiScale", uiScale); root.setAttribute ("donateUrl", donateUrl);
+    root.setAttribute ("masterGain", engine.masterGain.load()); root.setAttribute ("bandGain", engine.bandGain.load()); root.setAttribute ("bandGainVersion", 2); root.setAttribute ("inputBandMix", engine.inputBandMix.load()); root.setAttribute ("autoLevel", engine.autoLevel.load()); root.setAttribute ("followTempo", engine.followTempo.load()); root.setAttribute ("humanize", engine.humanize.load()); root.setAttribute ("swingScale", engine.swingScale.load()); root.setAttribute ("laybackMs", engine.laybackMs.load()); root.setAttribute ("drummer", engine.drummerId); root.setAttribute ("uiScale", uiScale); root.setAttribute ("donateUrl", donateUrl);
     root.setAttribute ("skin", skin == 1 ? "page" : "default");
     auto* cs = root.createNewChildElement ("Chairs");
     for (auto& c : engine.getChairs()) { auto* e = cs->createNewChildElement ("Chair");
@@ -1761,6 +1801,16 @@ void MainComponent::saveSession()
 void MainComponent::changeListenerCallback (juce::ChangeBroadcaster* src)
 {
     if (reconfiguring) return;
+    if (src != nullptr && deviceManager.getCurrentAudioDevice() != nullptr) {
+        // never let a device change (Audio tab selector, driver rescan) leave/save a setup with no stereo output
+        auto s = deviceManager.getAudioDeviceSetup();
+        if (s.outputChannels.countNumberOfSetBits() < 2 && sj::devpolicy::ensureStereoOutputChannels (s.outputChannels, s.useDefaultOutputChannels)) {
+            logEvent ("output: device change left no stereo output channels enabled - repaired to channels 1+2");
+            const juce::ScopedValueSetter<bool> svs (reconfiguring, true);
+            const auto err = deviceManager.setAudioDeviceSetup (s, true);
+            if (err.isNotEmpty()) logEvent ("output repair reopen failed: " + err);
+        }
+    }
     if (src != nullptr && splitDevice.isNotEmpty() && deviceManager.getCurrentAudioDeviceType() == "ASIO"
         && ! deviceManager.getAudioDeviceSetup().inputChannels.isZero()) {
         // the user ticked an ASIO input channel (e.g. the Real Tone cable in ASIO4ALL): that is an explicit choice, so the

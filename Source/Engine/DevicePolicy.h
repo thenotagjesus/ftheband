@@ -2,6 +2,7 @@
 // Copyright (C) 2026 FtheBand contributors
 #pragma once
 #include <JuceHeader.h>
+#include "DeviceRepair.h"
 
 namespace sj::devpolicy {
 
