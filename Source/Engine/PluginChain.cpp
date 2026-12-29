@@ -17,15 +17,28 @@ PluginChain::~PluginChain() { for (int i = 0; i < NumSlots; ++i) unload (i); }
 juce::String PluginChain::slotName (int s) const
 { auto* p = getInstance (s); return p ? p->getName() : juce::String ("(empty)"); }
 
-void PluginChain::prepareInstance (juce::AudioPluginInstance& p)
+namespace {
+/** Keep only the main bus (stereo preferred, mono fallback) and disable every extra
+    bus, so multi-output instruments (e.g. MT Power Drum Kit, 16 outs) fit the chain's
+    channel cap instead of being rejected. Instruments may have no input bus at all. */
+bool configureMainBusOnly (juce::AudioPluginInstance& p)
 {
-    // Prefer stereo in/out (most amp sims), fall back to mono, else whatever the plugin defaults to.
     for (auto set : { juce::AudioChannelSet::stereo(), juce::AudioChannelSet::mono() }) {
         auto layout = p.getBusesLayout();
-        if (layout.inputBuses.isEmpty() || layout.outputBuses.isEmpty()) break;
-        layout.inputBuses.getReference (0) = set; layout.outputBuses.getReference (0) = set;
-        if (p.setBusesLayout (layout)) break;
+        if (layout.outputBuses.isEmpty()) return false;
+        for (int i = 0; i < layout.inputBuses.size(); ++i)
+            layout.inputBuses.getReference (i) = i == 0 ? set : juce::AudioChannelSet::disabled();
+        for (int i = 0; i < layout.outputBuses.size(); ++i)
+            layout.outputBuses.getReference (i) = i == 0 ? set : juce::AudioChannelSet::disabled();
+        if (p.setBusesLayout (layout)) return true;
     }
+    return false;
+}
+} // namespace
+
+void PluginChain::prepareInstance (juce::AudioPluginInstance& p)
+{
+    configureMainBusOnly (p);
     p.setRateAndBufferSizeDetails (sampleRate, blockSize);
     p.prepareToPlay (sampleRate, blockSize);
 }
@@ -34,6 +47,7 @@ bool PluginChain::loadPlugin (int s, const juce::PluginDescription& d, juce::Str
 {
     auto inst = formatManager.createPluginInstance (d, sampleRate, blockSize, error);
     if (inst == nullptr) return false;
+    configureMainBusOnly (*inst);   // multi-out instruments: main stereo bus only
     if (inst->getTotalNumInputChannels() > maxPluginChannels || inst->getTotalNumOutputChannels() > maxPluginChannels) {
         error = "Plugin has too many channels"; return false;
     }
