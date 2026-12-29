@@ -2,7 +2,7 @@
 
 Free software under the GNU AGPL v3. Source code: https://github.com/thenotagjesus/ftheband (see `SOURCE.txt`).
 
-Version 0.2.0-beta. On first run FtheBand copies your saved settings, session and log from the old `%APPDATA%\SessionJam\` folder (`~/.config/SessionJam/` on Linux) into `Ftheband\`; the old folder is left untouched. Recordings now go to `Music/Ftheband Takes`; takes already saved in `Music/SessionJam Takes` are not moved.
+Version 0.2.2-beta. On first run FtheBand copies your saved settings, session and log from the old `%APPDATA%\SessionJam\` folder (`~/.config/SessionJam/` on Linux) into `Ftheband\`; the old folder is left untouched. Recordings now go to `Music/Ftheband Takes`; takes already saved in `Music/SessionJam Takes` are not moved.
 
 A play-along jam app with an adaptive backing band and per-track stem recording. See DESIGN.md for the architecture and roadmap.
 
@@ -14,7 +14,7 @@ A play-along jam app with an adaptive backing band and per-track stem recording.
 .\build.ps1 -NoAsio    # WASAPI/DirectSound only
 .\build.ps1 -AsioSdk C:\sdk\ASIOSDK   # use a local SDK
 ```
-The output is `build\Ftheband_artefacts\Release\FtheBand.exe`. To make a release zip (`dist\FtheBand-0.2.0-beta-win-x64.zip`) run `.\tools\package-win.ps1 -Commit <git-hash>` (the hash is stamped into `SOURCE.txt`; it is read from git if you omit it): it builds, downloads the nine CC0 sample packs listed in `catalog\packs.json` (cached in `%LOCALAPPDATA%\Ftheband-pack-cache`, every file checked against its SHA-256) and lays everything out next to `FtheBand.exe` (see "What is in the zip" below). Use `-NoBaseSamples` to leave out the base drum/bass/keys set, or `-PackCache <dir>` to choose the cache folder. JUCE 8.0.8 is fetched by CMake FetchContent. The ASIO SDK comes from Steinberg's official download (https://www.steinberg.net/asiosdk, dual GPLv3/proprietary licence), pinned to 2.3.4 with a SHA-256 check.
+The output is `build\Ftheband_artefacts\Release\FtheBand.exe`. To make a release zip (`dist\FtheBand-0.2.2-beta-win-x64.zip`) run `.\tools\package-win.ps1 -Commit <git-hash>` (the hash is stamped into `SOURCE.txt`; it is read from git if you omit it): it builds, downloads the nine CC0 sample packs listed in `catalog\packs.json` (cached in `%LOCALAPPDATA%\Ftheband-pack-cache`, every file checked against its SHA-256) and lays everything out next to `FtheBand.exe` (see "What is in the zip" below). Use `-NoBaseSamples` to leave out the base drum/bass/keys set, or `-PackCache <dir>` to choose the cache folder. JUCE 8.0.8 is fetched by CMake FetchContent. The ASIO SDK comes from Steinberg's official download (https://www.steinberg.net/asiosdk, dual GPLv3/proprietary licence), pinned to 2.3.4 with a SHA-256 check.
 
 ### Plug-in hosting (VST3 / VST2 / VST1)
 - **VST3** hosting is always built in, on Windows and Linux.
@@ -72,13 +72,62 @@ FtheBand never needs a third-party driver. In order of preference when you have 
 
 The cable and the Realtek have separate clocks, so expect a possible occasional click on long takes. FlexASIO is an alternative (optional download from the Setup check). Without any ASIO driver, the app uses the built-in low-latency mode above (or shared WASAPI if that cannot open) with the USB guitar interface as input.
 
-## Amp sims and effects
-1. On the **Inserts** tab, click **Plug-ins...**, then **Options... → Scan for new or updated VST3 plug-ins**. The scan starts with the default folders (`C:\Program Files\Common Files\VST3`; on Linux `~/.vst3`, `/usr/lib/vst3`, `/usr/local/lib/vst3`). Add your own folders in that prompt; they are remembered. On a VST2 build there is also a VST scan option, so you can add your `VstPlugins` folder.
-2. The plug-in list is saved to `%APPDATA%\Ftheband\plugins.xml`. A plug-in that crashes the scanner is blacklisted on the next scan.
-3. Click a slot — **Input** (your guitar) or **Insert 2–5** (the four band chairs) — choose **Load plug-in**, and pick your amp sim or effect. Its editor opens in its own window; use **Edit** to reopen it. Each slot has a **Bypass** toggle. No third-party plug-ins are bundled.
-4. The signal path is: guitar → **Input** insert → GuitarFX fader → *GuitarFX stem* and speakers. Each chair runs through its own insert (Insert 2–5) before the monitor mix and its stem, so stems include the insert. The **GuitarDI stem is always dry**, so you can re-amp it later.
-5. Total plug-in latency (`getLatencySamples` of the active slots) is shown above the slots. While a plug-in is being swapped, the dry signal is delayed by that same latency, so the sound does not jump.
-6. Loaded plug-ins, their full state and bypass settings are saved with the device setup in `%APPDATA%\Ftheband\session.xml` and restored at launch.
+## Amp sims, effects and VST instruments (two slots per chair)
+
+There is no inserts page. Every chair card on the **Band** tab has **two VST slots (A, then B)**
+under it — including the **Guitar** card, which is your own instrument as a chair.
+
+1. On the **Band** tab, click **Plug-ins...**, then **Options... → Scan for new or updated VST3
+   plug-ins** (or use "Scan for VST3 plug-ins..." in any slot's menu). The scan starts with the
+   default folders (`C:\\Program Files\\Common Files\\VST3`; on Linux `~/.vst3`, `/usr/lib/vst3`,
+   `/usr/local/lib/vst3`). Add your own folders in that prompt; they are remembered. On a VST2
+   build there is also a VST scan option, so you can add your `VstPlugins` folder.
+2. The plug-in list is saved to `%APPDATA%\\Ftheband\\plugins.xml`. A plug-in that crashes the
+   scanner is blacklisted on the next scan.
+3. Click a slot (A/B under a chair), choose **Load plug-in**, and pick an effect or instrument.
+   Its editor opens in its own window; **Edit** reopens it; each slot has a **Bypass** toggle.
+   No third-party plug-ins are bundled.
+4. **Guitar chair = audio effects** (e.g. NAM in A, delay in B). Signal: guitar → Guitar A → B →
+   monitor and the **GuitarFX stem (wet, stereo)**. The **GuitarDI stem is always dry**, so you
+   can re-amp it later.
+5. **Band chairs = MIDI instruments or effects.** A slot can host a VST3 *instrument*: it receives
+   that chair's MIDI (the exact notes the chair plays, generative or from an imported arrangement)
+   and generates the chair's audio, replacing the built-in sampler. Put the instrument in **A**
+   and an effect under it in **B** — e.g. an acoustic-guitar instrument + chorus, or a bass
+   instrument + compressor. Compatible examples: **Ample Guitar M series** and **Ample Bass**
+   (VST3; licensed separately from Ample Sound, **not bundled** — install and activate your own
+   copy, then scan). Any VST3 instrument that accepts MIDI note on/off works the same way.
+   With no instrument loaded, the instrument bypassed, or a load failure, the chair falls back
+   to its built-in sampler automatically. An instrument loaded on the Guitar chair receives no
+   MIDI (that chair is audio-only).
+
+   **Modern free VST instruments that fit the chairs** (examples, not endorsements; each is
+   **user-licensed and not bundled** — download, install and activate your own copy from the
+   maker, then scan; FtheBand's built-in samples remain the fallback):
+
+   | Chair | Free instruments |
+   |---|---|
+   | Bass | **Ample Bass P Lite** (Ample Bass series) |
+   | Acoustic / electric guitar | **Ample Guitar M Lite** (Ample Guitar M series), Ample Guitar LP Lite |
+   | Keys / EP / piano | **Spitfire LABS**, **Keyzone Classic**, **Dexed** (FM EP/synth) |
+   | Organ | **CollaB3** (tonewheel organ) |
+   | Synth (incl. dark industrial) | **Vital**, **Surge XT**, Dexed |
+   | Strings / pads | Spitfire LABS, Vital, Surge XT |
+   | Drums | **MT Power Drum Kit**, **Steven Slate Drums Free (SSD Free)** |
+   | Guitar amp (Guitar chair effect) | **Neural Amp Modeler (NAM)** |
+6. Chair stems are **stereo** (per-drum pan + room layer, post-plug-ins); GuitarFX is stereo wet,
+   GuitarDI mono dry, Mic mono. Guitar plug-in latency is shown on the Band tab and compensated
+   in the stems; a chair plug-in with latency delays only that chair. While a plug-in is being
+   swapped, the dry signal is delayed by the same latency so the sound does not jump.
+7. Loaded plug-ins, their full state, instrument/effect kind and bypass settings are saved in
+   `%APPDATA%\\Ftheband\\session.xml` and restored at launch. Old sessions migrate: the old
+   **Input** insert becomes **Guitar A** and **Insert 2–5** become each chair's **A** slot,
+   bypass and order preserved; B slots start empty.
+
+**Groove library:** the Band tab's **Groove** selector and **Library blend** crossfade the
+authored drum groove with patterns derived from the Groove MIDI Dataset (CC BY 4.0; see
+`docs/groove-library.md` and CREDITS.md). Auto picks a source performance by style + named
+drummer; blend 0 is the authored groove only.
 
 ## Use
 **Jam tab.** Pick your instrument (**Bass VI** is the default; also Guitar, Guitar drop D and 4-string bass) and your
@@ -98,12 +147,12 @@ The cable and the Realtek have separate clocks, so expect a possible occasional 
   and riffs are all expected. The band's bass chair plays normally by default. Two optional toggles, both off by default:
   **Bass chair octave up** (the bass moves up an octave and plays sparse roots and fifths) and **Mute bass chair**.
 
-**Band tab:** this holds the style (Rock, Funk, Blues, Ballad, or Metal: tight double-kick and root-locked chug bass that follow how hard you pick), fallback tempo, master, band and input level, auto-level, humanize/swing/layback, a **Drummer** selector (nine named drummers: kit + groove + personality, from Vintage and Rusty Rock to Brushes and Jazz Ride), and up to 4 **chairs** (Drums, Bass, Keys/EP, Percussion), each with a role, gain, mute and solo. **Inserts tab:** Input (guitar) plus Insert 2–5 (one per chair), see above. **Audio tab:** device setup.
+**Band tab:** this holds the style (Rock, Funk, Blues, Ballad, or Metal: tight double-kick and root-locked chug bass that follow how hard you pick), fallback tempo, master, band and input level, auto-level, humanize/swing/layback, a **Drummer** selector (nine named drummers: kit + groove + personality, from Vintage and Rusty Rock to Brushes and Jazz Ride), the **Guitar** chair card (your instrument: level, monitor, two VST slots), and up to 4 **band chairs** (Drums, Bass, Keys/EP, Percussion), each with a role, gain, mute, solo and two VST slots (instrument and/or effects, see above), plus the Groove selector and Library blend. **Audio tab:** device setup.
 
 **MIDI arrangements:** on the Jam tab below Record stems / Open takes, **Import MIDI Arrangement** loads a .mid song. The MIDI file is the authority: tempo, bars and chords come from the file and the band locks to it instead of following the guitar away from the song. Modes are Exact Song, Hybrid (per-chair MIDI/generative/off) and MIDI-guided jam (the band improvises over the song form), with loop, count-in, tempo scale, transpose, seek and **Mute my part** for the guitar/lead track.
 **About tab:** version, licence, credits, and a Donate link if one is configured.
 
-**Record stems** writes aligned 24-bit WAVs (GuitarDI, GuitarFX and one per chair) to `Music/Ftheband Takes`.
+**Record stems** writes aligned 24-bit WAVs (GuitarDI mono dry, GuitarFX stereo wet, one stereo stem per chair, Mic mono when present) to `Music/Ftheband Takes`.
 All settings are saved in `session.xml` (`%APPDATA%\Ftheband\` on Windows, `~/.config/Ftheband/` on Linux):
 instrument, tuning, cents, strangle, mute-bass-chair, style, fallback BPM, monitor, gains, UI scale, the chairs,
 the audio device and the plug-in chain. To show a Donate link on the About tab, set `donateUrl="https://..."` on the root

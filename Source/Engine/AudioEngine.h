@@ -46,8 +46,10 @@ struct EngineStatus {
 };
 
 /** Audio callback + analysis thread.
-    Audio thread (never locks or allocates): mono input ch 0 -> GuitarDI bus; Input VST insert -> GuitarFX;
-    the Band renders one bus per chair from the latest FollowerState; stereo mix out; every bus goes to the stem recorder.
+    Audio thread (never locks or allocates): mono input ch 0 -> GuitarDI bus; Guitar chair's
+    two VST slots (stereo) -> GuitarFX wet bus; the Band renders a stereo bus pair per chair
+    (per-drum pan + room layer), each through that chair's two VST slots; stereo mix out;
+    DI (dry mono), GuitarFX (wet stereo), chair stems (stereo, post-VST) and Mic go to the recorder.
     Blocks are processed in MaxChunk pieces, so any device buffer size works (nothing is dropped).
     Analysis thread: polls a lock-free FIFO (no signalling from the audio thread), runs ChordTracker and publishes
     EngineStatus through triple buffers (one for the audio thread, one for the UI).
@@ -90,6 +92,9 @@ public:
     juce::String drummerId { "vintage" };
     std::atomic<float> ghostDensity { 0.5f }, fillFrequency { 0.5f }, velocityCurve { 1.0f }, rideAmount { 0.35f };
     std::atomic<int> tomHigh { 48 }, tomMid { 45 }, tomLow { 41 };
+    /** Groove library selection/blend (BandPage; persisted). Pattern -2 authored, -1 auto. */
+    std::atomic<float> grooveBlend { 0.35f };
+    std::atomic<int> groovePattern { -1 };
     void setDrummer (const juce::String& id, bool applyDefaults) {
         const auto& p = drummerById (id); drummerId = p.id;
         ghostDensity = p.ghostDensity; fillFrequency = p.fillFrequency; velocityCurve = p.velocityCurve; rideAmount = p.rideAmount;
@@ -190,8 +195,9 @@ public:
     const EngineStatus& status() { uiStatus.consume(); return uiStatus.front(); }
 
     juce::StringArray stemNames() const;
+    std::vector<StemRecorder::StemSpec> stemSpecs() const;
     StemRecorder recorder;
-    PluginChain plugins;    // Input + Insert 2..5 = the four chairs
+    PluginChain plugins;    // two VST slots per chair: Guitar + four band chairs
     double getSampleRate() const { return sampleRate.load(); }
     int getDeviceBlockSize() const { return blockSize.load(); }
 
@@ -212,8 +218,12 @@ private:
     // audio-thread state
     std::atomic<bool> splitActive { false }, inPull { false }; std::vector<float> splitBuf = std::vector<float> (MaxChunk);
     std::atomic<bool> micActive { false }, recordMic { false }; std::vector<float> micBuf = std::vector<float> (MaxChunk);
-    static constexpr int MicBus = 2 + MaxChairs, NumBuses = MicBus + 1;
-    juce::AudioBuffer<float> buses;     // 0 DI, 1 FX, 2.. chairs, MicBus mic; MaxChunk samples, pre-sized
+    // Buses: 0 GuitarDI (mono), 1/2 GuitarFX L/R (wet), then a stereo pair per band chair, Mic last.
+    static constexpr int FxL = 1, FxR = 2, ChairBus0 = 3;
+    static constexpr int MicBus = ChairBus0 + 2 * MaxChairs, NumBuses = MicBus + 1;
+    static constexpr int chairBusL (int c) { return ChairBus0 + 2 * c; }
+    juce::AudioBuffer<float> buses;     // see bus layout above; MaxChunk samples, pre-sized
+    std::array<juce::MidiBuffer, MaxChairs> chairMidi;   // per-chair MIDI for instrument slots (audio thread)
     std::array<StemDelay, NumBuses> stemDelay; juce::AudioBuffer<float> recTap;   // delay-compensated recorder tap
     std::atomic<int> outLatSmp { 0 }, guitarInSmp { 0 }, micInSmp { 0 }, followerRt { 0 };
     FollowerState follower; uint32_t seenLock = 0, seenSession = 0; bool prevMidiPlaying = false;

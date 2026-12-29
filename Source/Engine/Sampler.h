@@ -13,10 +13,25 @@ namespace sj {
 struct Instrument {
     virtual ~Instrument() = default;
     virtual void prepare (double sampleRate) = 0;
-    virtual void noteOn (int note, int velocity, int offset) = 0;
+    /** pan: -1 left .. +1 right (equal-power in the stereo render; mono render folds down). */
+    virtual void noteOn (int note, int velocity, int offset, float pan = 0.0f) = 0;
     virtual void noteOff (int note) = 0;
     virtual void allNotesOff (float seconds) = 0;
     virtual void render (float* out, int n) = 0;
+    /** Stereo render: adds into outL/outR (caller clears). Default folds the mono render to both
+        sides at -3 dB; Sampler/PolySynth override with true per-voice pan (+ room layer). */
+    virtual void renderStereo (float* outL, float* outR, int n) {
+        float scratch[512];
+        for (int pos = 0; pos < n; pos += 512) {
+            const int len = juce::jmin (512, n - pos);
+            juce::FloatVectorOperations::clear (scratch, len);
+            render (scratch, len);
+            juce::FloatVectorOperations::addWithMultiply (outL + pos, scratch, 0.7071f, len);
+            juce::FloatVectorOperations::addWithMultiply (outR + pos, scratch, 0.7071f, len);
+        }
+    }
+    /** Room-layer send 0..1 (stereo render only; 0 = dry). */
+    virtual void setRoomSend (float) {}
     // MIDI arrangement controls (default: unsupported instruments ignore them)
     virtual void setPitchBend (float /*semitones*/) {}
     virtual void setGain (float /*gain*/) {}
@@ -43,7 +58,8 @@ public:
     explicit Sampler (const ZoneSet* set = nullptr) { setZones (set); }
     void setZones (const ZoneSet* set) { zoneSet = set; rr.assign (set ? (size_t) set->numGroups + 1 : 1, 0); }
     bool empty() const { return zoneSet == nullptr || zoneSet->zones.empty(); }
-    void prepare (double sampleRate) override { sr = sampleRate; for (auto& v : voices) v.active = false; }
+    void prepare (double sampleRate) override { sr = sampleRate; for (auto& v : voices) v.active = false;
+        roomL.assign ((size_t) juce::jmax (64, (int) (0.05 * sr)), 0.0f); roomR = roomL; roomPos = 0; roomLpL = roomLpR = 0; }
     float releaseSeconds = 0.08f;
     float gainTrim = 1.0f;
     float pitchBendSemis = 0, midiGain = 1.0f;
@@ -51,7 +67,7 @@ public:
     void setGain (float g) override { midiGain = juce::jlimit (0.0f, 2.0f, g); }
     std::function<int (int)> chokeGroup;   // note -> group (0 = none); new note kills same-group voices
 
-    void noteOn (int note, int velocity, int offset) override {
+    void noteOn (int note, int velocity, int offset, float pan = 0.0f) override {
         const Zone* z = pick (note, velocity); if (z == nullptr) return;
         if (chokeGroup) { const int g = chokeGroup (note); if (g != 0) for (auto& v : voices) if (v.active && v.group == g) v.release (sr, 0.02f); }
         Voice* v = nullptr;
@@ -63,32 +79,62 @@ public:
         const float vr = (float) velocity / (float) juce::jmax (1, z->vel);
         v->gain = gainTrim * std::pow ((float) velocity / 127.0f, 0.6f) * juce::jlimit (0.5f, 1.6f, std::pow (vr, 0.7f)) * 1.0f;
         v->env = 1.0f; v->relStep = 0;
+        const float a = (juce::jlimit (-1.0f, 1.0f, pan) + 1.0f) * juce::MathConstants<float>::halfPi * 0.5f;
+        v->gL = std::cos (a) * 1.4142f; v->gR = std::sin (a) * 1.4142f;
     }
     void noteOff (int note) override { for (auto& v : voices) if (v.active && v.note == note && ! v.releasing) v.release (sr, releaseSeconds); }
     void allNotesOff (float seconds) override { for (auto& v : voices) if (v.active) v.release (sr, seconds); }
 
-    void render (float* out, int n) override {
-        for (auto& v : voices) {
-            if (! v.active) continue;
-            const float* d = v.zone->data.getReadPointer (0); const int len = v.zone->data.getNumSamples();
-            int i = 0;
-            if (v.delay > 0) { i = juce::jmin (n, v.delay); v.delay -= i; if (i >= n) continue; }
-            for (; i < n; ++i) {
-                const int p = (int) v.pos; if (p + 1 >= len) { v.active = false; break; }
-                const float fr = (float) (v.pos - p);
-                float s = d[p] + fr * (d[p + 1] - d[p]);
-                // 1.5 ms fade-in removes any DC step at sample start
-                const float fade = v.pos < 72 ? (float) v.pos / 72.0f : 1.0f;
-                out[i] += s * v.gain * v.env * fade * midiGain;
-                v.pos += v.inc * std::pow (2.0, pitchBendSemis / 12.0);
-                if (v.releasing) { v.env -= v.relStep; if (v.env <= 0) { v.active = false; break; } }
+    void setRoomSend (float send) override { roomSend = juce::jlimit (0.0f, 1.0f, send); }
+    float roomSend = 0.18f;
+    void render (float* out, int n) override { renderImpl (out, out, n, true); }
+    void renderStereo (float* outL, float* outR, int n) override { renderImpl (outL, outR, n, false); }
+private:
+    /** Dry voices panned per note, plus a room layer: the dry stereo sum through two
+        decorrelated one-pole-lowpassed delay taps (~11 ms L / ~17 ms R early reflections)
+        at roomSend level. No reverb tail build-up, RT-safe, pre-allocated in prepare(). */
+    void renderImpl (float* outL, float* outR, int n, bool mono) {
+        float dryL[512], dryR[512];
+        for (int base = 0; base < n; base += 512) {
+            const int len = juce::jmin (512, n - base);
+            juce::FloatVectorOperations::clear (dryL, len); juce::FloatVectorOperations::clear (dryR, len);
+            for (auto& v : voices) {
+                if (! v.active) continue;
+                const float* d = v.zone->data.getReadPointer (0); const int zlen = v.zone->data.getNumSamples();
+                int i = 0;
+                if (v.delay > 0) { const int skip = juce::jmin (len, v.delay); v.delay -= skip; i = skip; if (i >= len) continue; }
+                for (; i < len; ++i) {
+                    const int p = (int) v.pos; if (p + 1 >= zlen) { v.active = false; break; }
+                    const float fr = (float) (v.pos - p);
+                    float smp = d[p] + fr * (d[p + 1] - d[p]);
+                    const float fade = v.pos < 72 ? (float) v.pos / 72.0f : 1.0f;
+                    const float g = smp * v.gain * v.env * fade * midiGain;
+                    dryL[i] += g * v.gL; dryR[i] += g * v.gR;
+                    v.pos += v.inc * std::pow (2.0, pitchBendSemis / 12.0);
+                    if (v.releasing) { v.env -= v.relStep; if (v.env <= 0) { v.active = false; break; } }
+                }
+                v.age += len;
             }
-            v.age += n;
+            const int roomLen = (int) roomL.size();
+            const int tapL = juce::jlimit (1, juce::jmax (1, roomLen - 1), (int) (0.011 * sr));
+            const int tapR = juce::jlimit (1, juce::jmax (1, roomLen - 1), (int) (0.017 * sr));
+            for (int i = 0; i < len; ++i) {
+                float wetL = 0, wetR = 0;
+                if (roomSend > 0.001f && roomLen > 2) {
+                    roomL[(size_t) roomPos] = dryL[i]; roomR[(size_t) roomPos] = dryR[i];
+                    roomLpL += 0.35f * (roomL[(size_t) ((roomPos - tapL + roomLen) % roomLen)] - roomLpL);
+                    roomLpR += 0.35f * (roomR[(size_t) ((roomPos - tapR + roomLen) % roomLen)] - roomLpR);
+                    wetL = roomLpL * roomSend; wetR = roomLpR * roomSend;
+                    roomPos = (roomPos + 1) % roomLen;
+                }
+                if (mono) outL[base + i] += (dryL[i] + dryR[i]) * 0.5f + (wetL + wetR) * 0.5f;
+                else { outL[base + i] += dryL[i] + wetL; outR[base + i] += dryR[i] + wetR; }
+            }
         }
     }
-private:
+    std::vector<float> roomL, roomR; int roomPos = 0; float roomLpL = 0, roomLpR = 0;
     struct Voice {
-        const Zone* zone = nullptr; int note = 0, delay = 0, group = 0; double pos = 0, inc = 1; float gain = 1, env = 1, relStep = 0;
+        const Zone* zone = nullptr; int note = 0, delay = 0, group = 0; double pos = 0, inc = 1; float gain = 1, env = 1, relStep = 0, gL = 1, gR = 1;
         bool active = false, releasing = false; int64_t age = 0;
         void release (double sr, float s) { if (releasing) return; releasing = true; relStep = 1.0f / juce::jmax (1.0f, (float) (s * sr)); }
     };

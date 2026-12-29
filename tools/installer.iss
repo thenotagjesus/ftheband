@@ -1,11 +1,11 @@
 ; FtheBand per-user installer (Inno Setup 6). No admin rights needed.
-; Build: ISCC.exe /DStageDir=<staged package folder> /DVersion=0.2.0-beta tools\installer.iss
+; Build: ISCC.exe /DStageDir=<staged package folder> /DVersion=0.2.2-beta tools\installer.iss
 ; StageDir must contain FtheBand.exe, samples\, docs (see tools\package-win.ps1 layout).
 #ifndef StageDir
-  #define StageDir "..\dist\FtheBand-0.2.0-beta-win-x64"
+  #define StageDir "..\dist\FtheBand-0.2.2-beta-win-x64"
 #endif
 #ifndef Version
-  #define Version "0.2.0-beta"
+  #define Version "0.2.2-beta"
 #endif
 
 [Setup]

@@ -9,8 +9,8 @@
 #   (no drivers or installers: FlexASIO is downloaded by the app from its official release only on the player's click; ASIO4ALL is only a link)
 # ASIO4ALL is NOT bundled (its licence forbids redistribution); the README links to https://asio4all.org.
 # Downloads are cached in -PackCache (default %LOCALAPPDATA%\Ftheband-pack-cache) and every file is checked against the sha256 in the catalog / pinned below.
-# Usage: .\tools\package-win.ps1 [-Version 0.2.0-beta] [-SkipBuild] [-Clean] [-AsioSdk C:\path\to\asiosdk] [-PackCache D:\cache] [-NoBaseSamples] [-NoPacks]
-param([string]$Version = "0.2.0-beta", [switch]$SkipBuild, [switch]$Clean, [string]$AsioSdk = "", [string]$PackCache = "",
+# Usage: .\tools\package-win.ps1 [-Version 0.2.2-beta] [-SkipBuild] [-Clean] [-AsioSdk C:\path\to\asiosdk] [-PackCache D:\cache] [-NoBaseSamples] [-NoPacks]
+param([string]$Version = "0.2.2-beta", [switch]$SkipBuild, [switch]$Clean, [string]$AsioSdk = "", [string]$PackCache = "",
       [switch]$NoBaseSamples, [switch]$NoPacks, [string]$Commit = "")
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"

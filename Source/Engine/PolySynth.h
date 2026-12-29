@@ -13,11 +13,13 @@ public:
     float pitchBendSemis = 0, midiGain = 1.0f;
     void setPitchBend (float semis) override { pitchBendSemis = semis; }
     void setGain (float g) override { midiGain = juce::jlimit (0.0f, 2.0f, g); }
-    void noteOn (int note, int vel, int) override {
+    void noteOn (int note, int vel, int, float pan = 0.0f) override {
         Voice* v = nullptr;
         for (auto& c : voices) if (! c.active) { v = &c; break; }
         if (! v) { v = &voices[0]; for (auto& c : voices) if (c.age > v->age) v = &c; }
-        *v = Voice(); v->active = true; v->note = note; v->vel = (float) vel / 127.0f;
+        *v = Voice(); v->active = true;
+        { const float a = (juce::jlimit (-1.0f, 1.0f, pan) + 1.0f) * juce::MathConstants<float>::halfPi * 0.5f;
+          v->gL = std::cos (a) * 1.4142f; v->gR = std::sin (a) * 1.4142f; } v->note = note; v->vel = (float) vel / 127.0f;
         v->f = 440.0 * std::pow (2.0, (note - 69) / 12.0); v->note = note;
         for (int i = 0; i < 3; ++i) v->ph[i] = 0.31 * i;
         if (mode == Pluck) {
@@ -28,7 +30,10 @@ public:
     }
     void noteOff (int note) override { for (auto& v : voices) if (v.active && v.note == note) v.rel = true; }
     void allNotesOff (float) override { for (auto& v : voices) v.rel = true; }
-    void render (float* out, int n) override {
+    void render (float* out, int n) override { renderImpl (out, out, n, true); }
+    void renderStereo (float* outL, float* outR, int n) override { renderImpl (outL, outR, n, false); }
+private:
+    void renderImpl (float* outL, float* outR, int n, bool mono) {
         const double tw = juce::MathConstants<double>::twoPi;
         const float atk = (float) (1.0 / (0.004 * sr));
         const float rel = mode == Organ ? (float) (1.0 / (0.03 * sr)) : (float) (1.0 / (0.08 * sr));
@@ -49,14 +54,15 @@ public:
                     const float y = 0.996f * 0.5f * (v.ks[(size_t) r] + v.ks[(size_t) r1]);
                     s = v.ks[(size_t) r]; v.ks[(size_t) r] = y; v.idx = r1; s *= 0.5f;
                 }
-                out[i] += s * v.env * (0.35f + 0.65f * v.vel) * midiGain;
+                const float g = s * v.env * (0.35f + 0.65f * v.vel) * midiGain;
+                if (mono) outL[i] += g * (v.gL + v.gR) * 0.5f;
+                else { outL[i] += g * v.gL; outR[i] += g * v.gR; }
                 ++v.age;
             }
         }
     }
-private:
     static constexpr size_t ksMax = 2048;
-    struct Voice { bool active = false, rel = false; int note = 0, L = 0, idx = 0; float vel = 0, env = 0, lp = 0; double f = 0; double ph[3] {}; int64_t age = 0; std::array<float, ksMax> ks {}; };
+    struct Voice { bool active = false, rel = false; int note = 0, L = 0, idx = 0; float vel = 0, env = 0, lp = 0, gL = 1, gR = 1; double f = 0; double ph[3] {}; int64_t age = 0; std::array<float, ksMax> ks {}; };
     Mode mode; double sr = 48000, lfo = 0; uint32_t counter = 0;
     std::array<Voice, 16> voices;
 };

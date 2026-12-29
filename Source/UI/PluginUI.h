@@ -19,25 +19,25 @@ private:
     std::unique_ptr<juce::PropertiesFile> props;
 };
 
-/** 4 insert-slot rows: [Insert n] [plugin name ▾] [Edit] [Bypass]. Plugin editors open in their own windows. */
-class PluginSlotsPanel : public juce::Component {
+/** One VST slot row, shown under its chair card (two per chair, Guitar included; there is
+    no inserts page): [A/B] [plugin name] [Edit] [Bypass]. The name menu loads/removes a
+    plug-in and offers "Scan for VST3 plug-ins...". Editors open in their own windows,
+    shared across rows via a static registry keyed by slot (one PluginChain in the app). */
+class PluginSlotRow : public juce::Component {
 public:
-    explicit PluginSlotsPanel (PluginChain&);
-    ~PluginSlotsPanel() override;
+    PluginSlotRow (PluginChain&, int slot, const juce::String& label);
+    ~PluginSlotRow() override;
     void resized() override;
     void refresh();
-    void setTargetNames (const juce::StringArray& names);
-    void openEditor (int slot);
-    void closeEditor (int slot);
-    std::function<void()> onChainChanged;   // e.g. save session
-    std::function<void()> onScanRequested;  // empty slot menu -> open scanner
+    void openEditor();
+    static void closeEditorFor (int slot);
+    struct EditorWindow;   // defined in PluginUI.cpp; public for the editor registry
+    std::function<void()> onChainChanged;
+    std::function<void()> onScanRequested;
 private:
-    void showSlotMenu (int slot);
-    struct EditorWindow;
-    PluginChain& chain;
-    juce::OwnedArray<juce::Label> labels; juce::StringArray targetNames;
-    juce::OwnedArray<juce::TextButton> nameButtons, editButtons;
-    juce::OwnedArray<juce::ToggleButton> bypassButtons;
-    std::array<std::unique_ptr<EditorWindow>, PluginChain::NumSlots> editors;
+    void showSlotMenu();
+    PluginChain& chain; int slot;
+    juce::Label label; juce::TextButton nameButton, editButton { "Edit" };
+    juce::ToggleButton bypassButton { "Bypass" };
 };
 } // namespace sj

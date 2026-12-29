@@ -485,10 +485,24 @@ struct BandPage : Content {
     juce::Label drummerL { {}, "Drummer" }, drummerInfo;
     juce::ComboBox drummer;
     juce::ToggleButton autoLevelBtn { "Auto-level band to guitar" }; juce::Label autoLevelReadout;
+    juce::Label grooveL { {}, "Groove" }, grooveBlendL { {}, "Library blend" };
+    juce::ComboBox groove; juce::Slider grooveBlend { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight };
+    juce::TextButton scanBtn { "Plug-ins..." }; juce::Label latencyL;
+    std::function<void()> onPluginsChanged;   // save session (set by MainComponent)
     juce::ToggleButton followTempoBtn { "Follow my tempo" }; juce::Label followReadout;
     struct Card : juce::Component {
         juce::Label title; juce::ComboBox type, role; juce::Slider gain { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight };
         juce::ToggleButton mute { "Mute" }, solo { "Solo" }; juce::TextButton remove { "Remove" };
+        juce::OwnedArray<PluginSlotRow> slots;   // two VST slots under the chair
+        void addSlots (PluginChain& chain, int pluginChair, PluginLibrary& lib, std::function<void()> changed) {
+            for (int sub = 0; sub < PluginChain::SlotsPerChair; ++sub) {
+                auto* row = slots.add (new PluginSlotRow (chain, PluginChain::slotFor (pluginChair, sub),
+                                                          sub == 0 ? "A" : "B"));
+                row->onChainChanged = changed;
+                row->onScanRequested = [&lib] { lib.showScanner(); };
+                addAndMakeVisible (row);
+            }
+        }
         Card() { for (auto* c : std::initializer_list<juce::Component*> { &title, &type, &role, &gain, &mute, &solo, &remove }) addAndMakeVisible (c);
                  type.addItemList (chairTypeNames(), 1); role.addItemList (chairRoleNames(), 1); gain.setRange (0, 2.5, 0.01);
                  role.setTooltip ("Role: Percussion = Style texture, Sparse shaker, Busy conga, High claves. Other chairs: Style / Sparse / Busy / High.");
@@ -500,8 +514,33 @@ struct BandPage : Content {
             type.setBounds (r.removeFromTop (26)); r.removeFromTop (6); role.setBounds (r.removeFromTop (26)); r.removeFromTop (6);
             gain.setBounds (r.removeFromTop (26)); r.removeFromTop (6);
             auto row = r.removeFromTop (26); mute.setBounds (row.removeFromLeft (70)); solo.setBounds (row.removeFromLeft (70)); remove.setBounds (row.removeFromRight (80));
+            r.removeFromTop (8);
+            for (auto* slotRow : slots) { slotRow->setBounds (r.removeFromTop (26)); r.removeFromTop (4); }
         }
     };
+    /** The player's instrument as a chair: input level, monitor toggle, two VST slots.
+        Its wet output is the GuitarFX stem; GuitarDI stays dry. */
+    struct GuitarCard : juce::Component {
+        juce::Label title { {}, "Guitar" }, help { {}, "your instrument - wet stem = GuitarFX, DI stays dry" };
+        juce::Slider gain { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight };
+        juce::ToggleButton monitor { "Monitor" };
+        juce::OwnedArray<PluginSlotRow> slots;
+        GuitarCard() { for (auto* c : std::initializer_list<juce::Component*> { &title, &help, &gain, &monitor }) addAndMakeVisible (c);
+            gain.setRange (0, 2, 0.01); gain.setTextBoxStyle (juce::Slider::TextBoxRight, false, 72, 20);
+            gain.setTextValueSuffix (" gain"); styleLabel (title, 17); title.setFont (font (17, true));
+            styleLabel (help, 12, textDim); }
+        void paint (juce::Graphics& g) override { g.setColour (panel); g.fillRoundedRectangle (getLocalBounds().toFloat(), panelCorner); }
+        void resized() override {
+            auto r = getLocalBounds().reduced (12, 10);
+            title.setBounds (r.removeFromTop (26)); r.removeFromTop (4);
+            help.setBounds (r.removeFromTop (26)); r.removeFromTop (6);
+            gain.setBounds (r.removeFromTop (26)); r.removeFromTop (6);
+            monitor.setBounds (r.removeFromTop (26).removeFromLeft (110));
+            r.removeFromTop (8);
+            for (auto* slotRow : slots) { slotRow->setBounds (r.removeFromTop (26)); r.removeFromTop (4); }
+        }
+    };
+    std::unique_ptr<GuitarCard> guitarCard;
     juce::OwnedArray<Card> cards;
 
     BandPage (MainComponent& mc, AudioEngine& en) : m (mc), e (en) {
@@ -555,6 +594,19 @@ struct BandPage : Content {
                                    "An imported MIDI arrangement still wins (file is authority).");
         followTempoBtn.onClick = [this] { e.followTempo = followTempoBtn.getToggleState(); };
         styleLabel (followReadout, 13, textDim);
+        for (auto* c : std::initializer_list<juce::Component*> { &grooveL, &groove, &grooveBlendL, &grooveBlend, &scanBtn, &latencyL })
+            addAndMakeVisible (c);
+        styleLabel (grooveL, 14, textDim); styleLabel (grooveBlendL, 14, textDim); styleLabel (latencyL, 13, textDim);
+        groove.addItem ("Authored only", 1); groove.addItem ("Auto (style + drummer)", 2);
+        { int n = 0; const auto* lib = grooveLibrary (n);
+          for (int i = 0; i < n; ++i) groove.addItem (lib[i].name, 3 + i); }
+        groove.setTooltip ("Groove library derived from the Groove MIDI Dataset (CC BY, see CREDITS): "
+                           "Auto picks a source performance by style + named drummer; blend crossfades "
+                           "hit probability, velocity and timing with the authored groove.");
+        groove.onChange = [this] { e.groovePattern = groove.getSelectedId() - 3; };   // 1->-2 authored, 2->-1 auto, 3+i->i
+        grooveBlend.setRange (0, 1, 0.01); grooveBlend.setTextBoxStyle (juce::Slider::TextBoxRight, false, 56, 22);
+        grooveBlend.onValueChange = [this] { e.grooveBlend = (float) grooveBlend.getValue(); };
+        scanBtn.onClick = [this] { m.pluginLibrary.showScanner(); };
         syncFromEngine();
     }
     void refreshDrummer() {
@@ -570,6 +622,8 @@ struct BandPage : Content {
         band.setValue (e.bandGain.load(), juce::dontSendNotification); mix.setValue (e.inputBandMix.load(), juce::dontSendNotification); band.updateText(); mix.updateText();
         autoLevelBtn.setToggleState (e.autoLevel.load(), juce::dontSendNotification);
         followTempoBtn.setToggleState (e.followTempo.load(), juce::dontSendNotification);
+        groove.setSelectedId (e.groovePattern.load() + 3, juce::dontSendNotification);
+        grooveBlend.setValue (e.grooveBlend.load(), juce::dontSendNotification);
         human.setValue (e.humanize.load(), juce::dontSendNotification); swing.setValue (e.swingScale.load(), juce::dontSendNotification);
         lay.setValue (e.laybackMs.load(), juce::dontSendNotification); rebuild();
     }
@@ -585,9 +639,27 @@ struct BandPage : Content {
                                   juce::dontSendNotification);
         followReadout.setText (e.followTempo.load() && e.followBpmNow.load() > 0
             ? juce::String (e.followBpmNow.load(), 1) + " BPM" : juce::String(), juce::dontSendNotification);
+        const int lat = e.plugins.getTotalLatencySamples();
+        latencyL.setText ("Guitar VST latency " + juce::String (lat) + " smp ("
+                          + juce::String (1000.0 * lat / e.getSampleRate(), 1) + " ms, compensated in stems)",
+                          juce::dontSendNotification);
+        if (guitarCard) for (auto* r : guitarCard->slots) r->refresh();
+        for (auto* c : cards) for (auto* r : c->slots) r->refresh();
     }
     void rebuild() {
         cards.clear(); auto specs = e.getChairs();
+        guitarCard = std::make_unique<GuitarCard>(); addAndMakeVisible (guitarCard.get());
+        guitarCard->gain.setValue (e.guitarGain.load(), juce::dontSendNotification);
+        guitarCard->monitor.setToggleState (e.monitorGuitar.load(), juce::dontSendNotification);
+        guitarCard->gain.onValueChange = [this] { e.guitarGain = (float) guitarCard->gain.getValue(); };
+        guitarCard->monitor.onClick = [this] { e.monitorGuitar = guitarCard->monitor.getToggleState(); };
+        for (int sub = 0; sub < PluginChain::SlotsPerChair; ++sub) {
+            auto* row = guitarCard->slots.add (new PluginSlotRow (e.plugins,
+                PluginChain::slotFor (PluginChain::GuitarChair, sub), sub == 0 ? "A" : "B"));
+            row->onChainChanged = onPluginsChanged;
+            row->onScanRequested = [this] { m.pluginLibrary.showScanner(); };
+            guitarCard->addAndMakeVisible (row);
+        }
         for (int i = 0; i < (int) specs.size(); ++i) {
             auto* c = cards.add (new Card()); addAndMakeVisible (c); const auto& s = specs[(size_t) i];
             c->title.setText ("Chair " + juce::String (i + 1), juce::dontSendNotification);
@@ -603,6 +675,7 @@ struct BandPage : Content {
             c->solo.onClick = [this, i, c] { e.setChairSolo (i, c->solo.getToggleState()); };
             c->remove.onClick = [this, i] { auto v = e.getChairs(); if (i < (int) v.size()) { v.erase (v.begin() + i); e.setChairs (v);
                 requestRebuild(); } };
+            c->addSlots (e.plugins, i + 1, m.pluginLibrary, onPluginsChanged);   // band chair i = plugin chair i+1
         }
         addBtn.setEnabled (specs.size() < (size_t) MaxChairs);
         resized();
@@ -628,55 +701,21 @@ struct BandPage : Content {
         r.removeFromTop (6); row = r.removeFromTop (30);
         drummerL.setBounds (row.removeFromLeft (80)); drummer.setBounds (row.removeFromLeft (260)); row.removeFromLeft (14);
         drummerInfo.setBounds (row);
+        r.removeFromTop (6); row = r.removeFromTop (30);
+        grooveL.setBounds (row.removeFromLeft (52)); groove.setBounds (row.removeFromLeft (340)); row.removeFromLeft (14);
+        grooveBlendL.setBounds (row.removeFromLeft (96)); grooveBlend.setBounds (row.removeFromLeft (220)); row.removeFromLeft (14);
+        scanBtn.setBounds (row.removeFromLeft (110)); row.removeFromLeft (14); latencyL.setBounds (row);
         r.removeFromTop (12);
-        const int cw = 290, ch = 196, gap = 14; const int perRow = juce::jmax (1, (r.getWidth() + gap) / (cw + gap));
-        for (int i = 0; i <= cards.size(); ++i) {
+        const int cw = 320, ch = 264, gap = 14; const int perRow = juce::jmax (1, (r.getWidth() + gap) / (cw + gap));
+        const int total = cards.size() + 1;   // guitar card first, then band chairs, then Add
+        for (int i = 0; i <= total; ++i) {
             auto cell = juce::Rectangle<int> (r.getX() + (i % perRow) * (cw + gap), r.getY() + (i / perRow) * (ch + gap), cw, ch);
-            if (i < cards.size()) cards[i]->setBounds (cell); else addBtn.setBounds (cell.withSizeKeepingCentre (160, 40));
+            if (i == 0) { if (guitarCard) guitarCard->setBounds (cell); }
+            else if (i <= cards.size()) cards[i - 1]->setBounds (cell);
+            else addBtn.setBounds (cell.withSizeKeepingCentre (160, 40));
         }
     }
     void paint (juce::Graphics& g) override { g.fillAll (bg); }
-};
-
-// ================================================================================================ Inserts
-struct InsertsPage : Content {
-    AudioEngine& e; PluginLibrary& lib;
-    PluginSlotsPanel slots; juce::TextButton scan { "Plug-ins..." }; juce::Label help, help2, latency;
-    std::function<void()> onChanged;
-    InsertsPage (AudioEngine& en, PluginLibrary& l) : e (en), lib (l), slots (en.plugins) {
-        for (auto* c : std::initializer_list<juce::Component*> { &slots, &scan, &help, &help2, &latency }) addAndMakeVisible (c);
-        styleLabel (help, 14, textDim); styleLabel (help2, 14, textDim); styleLabel (latency, 15);
-        help2.setJustificationType (juce::Justification::topLeft);
-        help2.setText ("Inserts run inside the audio callback on the same samples (no extra buffer of delay); only a plug-in's own reported\n"
-                       "latency adds to what you hear. Guitar insert latency is compensated in the stems; a chair plug-in with latency delays only that chair.",
-                       juce::dontSendNotification);
-        help.setText ("One VST3 insert per chair: Input = Shaun guitar, Insert 2..5 = the four chairs in order. Click a slot to load one, Edit opens its window, Bypass per insert. DI stem dry; chair stems include their insert.",
-                      juce::dontSendNotification);
-        scan.onClick = [this] { lib.showScanner(); };
-        slots.onScanRequested = [this] { lib.showScanner(); };
-        slots.refresh();
-    }
-    void resized() override {
-        auto r = getLocalBounds().reduced (16);
-        auto row = r.removeFromTop (32); scan.setBounds (row.removeFromLeft (140)); row.removeFromLeft (16); latency.setBounds (row);
-        r.removeFromTop (8); help.setBounds (r.removeFromTop (24)); r.removeFromTop (8);
-        slots.setBounds (r.removeFromTop (PluginChain::NumSlots * 30 + 8).removeFromLeft (820));
-        r.removeFromTop (8); help2.setBounds (r.removeFromTop (40).removeFromLeft (900));
-    }
-    void paint (juce::Graphics& g) override { g.fillAll (bg); }
-    void tick() override {
-        juce::StringArray targets { "Input" };
-        for (auto& c : e.getChairs()) targets.add (chairTypeNames()[(int) c.type]);
-        slots.setTargetNames (targets);
-        const int lat = e.plugins.getTotalLatencySamples(); const double sr = e.getSampleRate();
-        juce::String t; t << "Insert latency: " << lat << " smp (" << juce::String (1000.0 * lat / sr, 1) << " ms, compensated in the stems)  |";
-        for (int i = 0; i < PluginChain::NumSlots; ++i) {
-            t << "  " << (i + 1) << ": ";
-            if (e.plugins.getInstance (i) == nullptr) t << "-";
-            else t << e.plugins.slotLatencySamples (i) << (e.plugins.isBypassed (i) ? " (byp)" : "");
-        }
-        latency.setText (t, juce::dontSendNotification);
-    }
 };
 
 // ================================================================================================ Audio
@@ -1011,8 +1050,7 @@ MainComponent::MainComponent (bool openAudio) : audioOpen (openAudio)
     auto* jam = new JamPage (*this, engine); onStartStop = [jam] { jam->startStop(); };
     add ("Jam", jam, 1200, 900);
     setWantsKeyboardFocus (true);
-    add ("Band", new BandPage (*this, engine), 1200, 632);
-    auto* ins = new InsertsPage (engine, pluginLibrary); add ("Inserts", ins, 880, 540);
+    auto* bandPage = new BandPage (*this, engine); add ("Band", bandPage, 1200, 980);
     add ("Audio", new AudioPage (*this), 1150, 690);
     add ("Get more sounds", new SoundsPage (engine), 1200, 600);
     add ("About", new AboutPage (*this, donateUrl), 900, 640);
@@ -1026,8 +1064,8 @@ MainComponent::MainComponent (bool openAudio) : audioOpen (openAudio)
                 juce::StringArray errs; engine.plugins.restoreFromXml (*pc, errs, pluginSlotMap);
                 if (! errs.isEmpty()) juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Some plug-ins failed to load", errs.joinIntoString ("\n"));
             }
-        ins->slots.refresh();
-        ins->slots.onChainChanged = [this] { saveSession(); };
+        bandPage->onPluginsChanged = [this] { saveSession(); };
+        bandPage->rebuild();   // slot rows pick up restored plug-ins + the save callback
         deviceManager.addChangeListener (this);
         changeListenerCallback (nullptr);
         juce::Timer::callAfterDelay (1500, [sp = juce::Component::SafePointer<MainComponent> (this)] { if (sp != nullptr) sp->maybeShowSetupAtStart(); });
@@ -1686,6 +1724,8 @@ void MainComponent::loadSession()
     engine.inputBandMix = (float) juce::jlimit (-1.0, 1.0, x.getDoubleAttribute ("inputBandMix", 0.0));
     engine.autoLevel = x.getBoolAttribute ("autoLevel", false);
     engine.followTempo = x.getBoolAttribute ("followTempo", true);
+    engine.grooveBlend = (float) juce::jlimit (0.0, 1.0, x.getDoubleAttribute ("grooveBlend", 0.35));
+    engine.groovePattern = juce::jlimit (-2, 64, x.getIntAttribute ("groovePattern", -1));
     engine.humanize = (float) juce::jlimit (0.0, 2.0, x.getDoubleAttribute ("humanize", 1.0));
     engine.swingScale = (float) juce::jlimit (0.0, 2.0, x.getDoubleAttribute ("swingScale", 1.0));
     engine.laybackMs = (float) juce::jlimit (-10.0, 20.0, x.getDoubleAttribute ("laybackMs", 0.0));
@@ -1705,17 +1745,30 @@ void MainComponent::loadSession()
     }
     if (auto* cs = x.getChildByName ("Chairs")) {
         std::vector<ChairSpec> v; const auto names = chairTypeNames();
-        pluginSlotMap = { 0 };   // Input insert always stays Input; chair slots remapped by saved chair order
+        // Plugin slot migration. v2 (two slots per chair): Guitar A/B stay, each saved
+        // chair's A/B follow that chair. Legacy v1 (Input + Insert 2..5): Input -> Guitar A
+        // (e.g. NAM), Insert k -> that chair's slot A (e.g. bypassed ChowMatrix on Drums),
+        // bypass/order preserved by restoreFromXml. Slot B starts empty.
+        const int pcVersion = savedSession->getChildByName ("PluginChain") != nullptr
+            ? savedSession->getChildByName ("PluginChain")->getIntAttribute ("version", 1) : 1;
+        pluginSlotMap = pcVersion >= 2 ? std::vector<int> { 0, 1 } : std::vector<int> { 0 };
+        auto mapChair = [&] (int currentPos) {
+            if (pcVersion >= 2) {
+                pluginSlotMap.push_back (currentPos < 0 ? -1 : PluginChain::slotFor (currentPos + 1, 0));
+                pluginSlotMap.push_back (currentPos < 0 ? -1 : PluginChain::slotFor (currentPos + 1, 1));
+            } else
+                pluginSlotMap.push_back (currentPos < 0 ? -1 : PluginChain::slotFor (currentPos + 1, 0));
+        };
         for (auto* c : cs->getChildWithTagNameIterator ("Chair")) {
-            const int t = names.indexOf (c->getStringAttribute ("type"));   // Synth/DJ/Organ/Pad/Strings/Sampler/Rhythm Guitar dropped
-            if (t < 0) { pluginSlotMap.push_back (-1); continue; }
+            const int t = names.indexOf (c->getStringAttribute ("type"));
+            if (t < 0) { mapChair (-1); continue; }
             ChairSpec spec { (ChairType) t, juce::jlimit (0, 3, c->getIntAttribute ("role")),
                              (float) c->getDoubleAttribute ("gain", 0.8), c->getBoolAttribute ("mute"), c->getBoolAttribute ("solo") };
             auto dup = std::find_if (v.begin(), v.end(), [&] (const ChairSpec& o) { return o.type == spec.type; });
             if (dup != v.end()) { dup->gain = juce::jmax (dup->gain, spec.gain); dup->mute = dup->mute && spec.mute;
-                                  pluginSlotMap.push_back (1 + (int) (dup - v.begin())); }
-            else if (v.size() < (size_t) MaxChairs) { pluginSlotMap.push_back (1 + (int) v.size()); v.push_back (spec); }
-            else pluginSlotMap.push_back (-1);
+                                  mapChair ((int) (dup - v.begin())); }
+            else if (v.size() < (size_t) MaxChairs) { mapChair ((int) v.size()); v.push_back (spec); }
+            else mapChair (-1);
         }
         // Seat missing chairs of the four-chair lineup (appended, kept chairs keep insert slots):
         // a Drums+DJ session must not come back as muted drums alone.
@@ -1774,6 +1827,7 @@ void MainComponent::saveSession()
     root.setAttribute ("monitor", engine.monitorGuitar.load()); root.setAttribute ("inputGain", engine.guitarGain.load());
     root.setAttribute ("masterGain", engine.masterGain.load()); root.setAttribute ("bandGain", engine.bandGain.load()); root.setAttribute ("bandGainVersion", 2); root.setAttribute ("inputBandMix", engine.inputBandMix.load()); root.setAttribute ("autoLevel", engine.autoLevel.load()); root.setAttribute ("followTempo", engine.followTempo.load()); root.setAttribute ("humanize", engine.humanize.load()); root.setAttribute ("swingScale", engine.swingScale.load()); root.setAttribute ("laybackMs", engine.laybackMs.load()); root.setAttribute ("drummer", engine.drummerId); root.setAttribute ("uiScale", uiScale); root.setAttribute ("donateUrl", donateUrl);
     root.setAttribute ("skin", skin == 1 ? "page" : "default");
+    root.setAttribute ("grooveBlend", engine.grooveBlend.load()); root.setAttribute ("groovePattern", engine.groovePattern.load());
     auto* cs = root.createNewChildElement ("Chairs");
     for (auto& c : engine.getChairs()) { auto* e = cs->createNewChildElement ("Chair");
         e->setAttribute ("type", chairTypeNames()[(int) c.type]); e->setAttribute ("role", c.role); e->setAttribute ("gain", c.gain);

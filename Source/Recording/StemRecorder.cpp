@@ -12,23 +12,31 @@ StemRecorder::~StemRecorder() { stop(); stopThread (2000); }
 
 bool StemRecorder::start (const juce::File& folder, const juce::StringArray& names, double sr)
 {
+    std::vector<StemSpec> specs;
+    for (auto& n : names) specs.push_back ({ n, 1 });
+    return start (folder, specs, sr);
+}
+bool StemRecorder::start (const juce::File& folder, const std::vector<StemSpec>& stems, double sr)
+{
     stop();
-    if (names.isEmpty() || names.size() > MaxStems) return false;
+    int totalCh = 0; for (auto& st : stems) totalCh += juce::jlimit (1, 2, st.channels);
+    if (stems.empty() || totalCh > MaxStems) return false;
     folder.createDirectory();
     auto take = juce::Time::getCurrentTime().formatted ("%Y%m%d_%H%M%S");
     juce::WavAudioFormat wav;
     std::vector<std::unique_ptr<juce::AudioFormatWriter>> fresh;
-    for (auto& n : names) {
-        auto f = folder.getChildFile (take + "_" + n + ".wav");
+    for (auto& st : stems) {
+        auto f = folder.getChildFile (take + "_" + st.name + ".wav");
         std::unique_ptr<juce::OutputStream> os (f.createOutputStream().release());
         if (os == nullptr) return false;
-        auto* w = wav.createWriterFor (os.get(), sr, 1, 24, {}, 0);
+        auto* w = wav.createWriterFor (os.get(), sr, (unsigned) juce::jlimit (1, 2, st.channels), 24, {}, 0);
         if (w == nullptr) return false;
         os.release();
         fresh.emplace_back (w);
     }
     const juce::ScopedLock sl (drainLock);
-    writers = std::move (fresh); fifo.reset(); nStems = names.size();
+    writers = std::move (fresh); fifo.reset(); nStems = totalCh;
+    stemChannels.clear(); for (auto& st : stems) stemChannels.push_back (juce::jlimit (1, 2, st.channels));
     lastFolder = folder; written = 0; droppedBlocks = 0; droppedSamples = 0;
     active = true;
     return true;
@@ -73,7 +81,14 @@ void StemRecorder::drain()   // caller holds drainLock
               for (int i = 0; i < len; ++i) { const float* f = buf.data() + (size_t) (start + i) * MaxStems;
                   for (int s = 0; s < ns; ++s) deint.setSample (s, off + i, f[s]); } };
           get (r.startIndex1, r.blockSize1, 0); get (r.startIndex2, r.blockSize2, r.blockSize1); }
-        for (int s = 0; s < ns && s < (int) writers.size(); ++s) { const float* p = deint.getReadPointer (s); writers[(size_t) s]->writeFromFloatArrays (&p, 1, k); }
+        int chBase = 0;
+        for (size_t s = 0; s < writers.size() && chBase < ns; ++s) {
+            const int nch = s < stemChannels.size() ? stemChannels[s] : 1;
+            const float* ptrs[2] = { deint.getReadPointer (chBase),
+                                     deint.getReadPointer (juce::jmin (ns - 1, chBase + 1)) };
+            writers[s]->writeFromFloatArrays (ptrs, nch, k);
+            chBase += nch;
+        }
     }
 }
 

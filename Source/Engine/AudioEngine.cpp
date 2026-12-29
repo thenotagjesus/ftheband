@@ -3,12 +3,13 @@
 #include "Engine/AudioEngine.h"
 
 namespace sj {
-static constexpr int NumFixedStems = 2;   // GuitarDI, GuitarFX
+static constexpr int NumFixedChannels = 3;   // GuitarDI (mono) + GuitarFX L/R (wet stereo)
 
 AudioEngine::AudioEngine() : juce::Thread ("Analysis")
 {
     fifoBuf.resize ((size_t) fifo.getTotalSize());
     buses.setSize (NumBuses, MaxChunk); recTap.setSize (NumBuses, MaxChunk);
+    for (auto& m : chairMidi) m.ensureSize (8192);
     for (auto& d : stemDelay) d.prepare (MaxChunk);
     for (int i = 0; i < MaxChairs; ++i) { chairGain[(size_t) i] = 0.8f; chairMute[(size_t) i] = false; chairSolo[(size_t) i] = false; }
     library = std::make_shared<SampleLibrary>(); library->load();
@@ -67,12 +68,19 @@ void AudioEngine::collectLibraries()
     if (! band.swapIdle()) { libraryIdleTicks = 0; return; }
     if (++libraryIdleTicks >= 2) oldLibraries.clear();   // the running config was built from `library`
 }
+std::vector<StemRecorder::StemSpec> AudioEngine::stemSpecs() const
+{
+    std::vector<StemRecorder::StemSpec> s { { "GuitarDI", 1 }, { "GuitarFX", 2 } };
+    auto names = chairTypeNames();
+    std::map<int, int> seen;
+    for (auto& c : getChairs()) { auto n = names[(int) c.type].replaceCharacters ("/ ", "--");
+        const int k = ++seen[(int) c.type]; s.push_back ({ k > 1 ? n + juce::String (k) : n, 2 }); }
+    if (micActive.load()) s.push_back ({ "Mic", 1 });
+    return s;
+}
 juce::StringArray AudioEngine::stemNames() const
 {
-    juce::StringArray s { "GuitarDI", "GuitarFX" }; auto names = chairTypeNames();
-    std::map<int, int> seen; for (auto& c : getChairs()) { auto n = names[(int) c.type].replaceCharacters ("/ ", "--"); const int k = ++seen[(int) c.type]; s.add (k > 1 ? n + juce::String (k) : n); }
-    if (micActive.load()) s.add ("Mic");
-    return s;
+    juce::StringArray s; for (auto& sp : stemSpecs()) s.add (sp.name); return s;
 }
 bool AudioEngine::loadMidiFile (const juce::File& f)
 {
@@ -109,9 +117,9 @@ void AudioEngine::submitMidiSettings()
 }
 bool AudioEngine::startRecording (const juce::File& folder)
 {
-    const auto names = stemNames();
-    recordMic.store (names.contains ("Mic"));    // fixed for the whole take (stem count must not change mid-take)
-    return recorder.start (folder, names, getSampleRate());
+    const auto specs = stemSpecs();
+    recordMic.store (micActive.load());    // fixed for the whole take (stem count must not change mid-take)
+    return recorder.start (folder, specs, getSampleRate());
 }
 
 // ------------------------------------------------------------------------------------------------ latency compensation
@@ -131,8 +139,11 @@ void AudioEngine::updateStemDelays()
     const int g = guitarInSmp.load(), mIn = micActive.load() ? micInSmp.load() : g, P = juce::jmax (g, mIn);
     const int rt = juce::jmax (0, outLatSmp.load() + g + latencyTrimSamples.load());
     stemDelay[0].setDelay (L + (P - g));
-    stemDelay[1].setDelay (P - g);
-    for (int c = 0; c < MaxChairs; ++c) stemDelay[(size_t) (2 + c)].setDelay (L + rt + (P - g));
+    stemDelay[FxL].setDelay (P - g); stemDelay[FxR].setDelay (P - g);
+    for (int c = 0; c < MaxChairs; ++c) {
+        stemDelay[(size_t) chairBusL (c)].setDelay (L + rt + (P - g));
+        stemDelay[(size_t) chairBusL (c) + 1].setDelay (L + rt + (P - g));
+    }
     stemDelay[(size_t) MicBus].setDelay (L + (P - mIn));
     appliedPdcSamples = L; appliedRtSamples = rt; appliedMicSkew = mIn - g; followerRt = rt;
 }
@@ -200,13 +211,17 @@ void AudioEngine::processChunk (const float* in, const float* mic, float* const*
         sessionStartAt.store (fifoWritten.load()); sessionStartGen.store (req);
     }
     buses.clear (0, n);
-    float* di = buses.getWritePointer (0); float* fx = buses.getWritePointer (1);
+    float* di = buses.getWritePointer (0);
+    float* fxL = buses.getWritePointer (FxL); float* fxR = buses.getWritePointer (FxR);
+    float* fx = fxL;   // mono view for level/auto-level maths below
     if (in != nullptr) juce::FloatVectorOperations::copy (di, in, n);
 
     float peak = 0, sumSq = 0;
-    for (int i = 0; i < n; ++i) { const float x = di[i]; peak = juce::jmax (peak, std::abs (x)); sumSq += x * x; fx[i] = x; }
+    for (int i = 0; i < n; ++i) { const float x = di[i]; peak = juce::jmax (peak, std::abs (x)); sumSq += x * x; fxL[i] = x; fxR[i] = x; }
     inputPeak = juce::jmax (peak, inputPeak.load() * 0.95f); inputRms = std::sqrt (sumSq / (float) juce::jmax (1, n));
-    plugins.processSlot (0, fx, n);   // Input insert
+    // Guitar chair: both VST slots, stereo. GuitarFX stem (below) is this wet signal;
+    // GuitarDI stays dry. This is the processed-guitar stem Shaun asked to keep.
+    plugins.processChair (PluginChain::GuitarChair, fxL, fxR, n);
 
     // ---- feed the analysis thread: lock-free, no wake-up call (the analysis thread polls every 2 ms)
     if (fifo.getFreeSpace() >= n) {
@@ -256,6 +271,9 @@ void AudioEngine::processChunk (const float* in, const float* mic, float* const*
     band.ghostDensity = ghostDensity.load(); band.fillFrequency = fillFrequency.load();
     band.velocityCurve = velocityCurve.load(); band.rideAmount = rideAmount.load();
     band.tomHigh = tomHigh.load(); band.tomMid = tomMid.load(); band.tomLow = tomLow.load();
+    band.grooveBlend = grooveBlend.load(); band.groovePattern = groovePattern.load();
+    { int seed = 0; for (size_t i = 0; i < drummerPresets().size(); ++i) if (drummerId == drummerPresets()[i].id) seed = (int) i;
+      band.grooveDrummerSeed = seed; }
     band.playerIsBass = bassGiveWay.load(); band.holdBars = holdBars.load(); band.startMode = startMode.load(); band.countInClick = countInClick.load();
     if (phaseAtomic.load() == (int) Phase::Listening && bandStartReq.exchange (false)) band.requestStart();
     band.muteBassForBassPlayer = muteBassChair.load();
@@ -263,14 +281,16 @@ void AudioEngine::processChunk (const float* in, const float* mic, float* const*
     if (auto* cfg = band.current())
         for (int c = 0; c < nc; ++c) { auto& ch = *cfg->chairs[(size_t) c];
             ch.gain = chairGain[(size_t) c].load(); ch.mute = chairMute[(size_t) c].load(); ch.solo = chairSolo[(size_t) c].load(); }
-    float* chairOut[MaxChairs]; for (int c = 0; c < MaxChairs; ++c) chairOut[c] = buses.getWritePointer (NumFixedStems + c);
-    band.process (follower, chairOut, MaxChairs, n);
+    float* chairL[MaxChairs]; float* chairR[MaxChairs];
+    for (int c = 0; c < MaxChairs; ++c) { chairL[c] = buses.getWritePointer (chairBusL (c));
+                                          chairR[c] = buses.getWritePointer (chairBusL (c) + 1); }
+    band.processStereo (follower, chairL, chairR, MaxChairs, n);
     // ---- auto-level rider: measure guitar (FX, as monitored) vs band sum, ease trim toward equal loudness.
     // Slow + bounded + frozen in silence, so it rides levels instead of pumping; off = trim eases back to 1.
     {
         float gSq = 0, bSq = 0;
         for (int i = 0; i < n; ++i) gSq += fx[i] * fx[i];
-        for (int c = 0; c < nc; ++c) for (int i = 0; i < n; ++i) bSq += chairOut[c][i] * chairOut[c][i];
+        for (int c = 0; c < nc; ++c) for (int i = 0; i < n; ++i) bSq += 0.5f * (chairL[c][i] * chairL[c][i] + chairR[c][i] * chairR[c][i]);
         const float gRms = std::sqrt (gSq / (float) juce::jmax (1, n)) * guitarGain.load();
         const float bRms = std::sqrt (bSq / (float) juce::jmax (1, n)) * bandGain.load();
         const float envK = 1.0f - std::exp (-(float) n / (0.7f * (float) sampleRate.load()));   // ~0.7 s envelope
@@ -285,8 +305,26 @@ void AudioEngine::processChunk (const float* in, const float* mic, float* const*
         autoTrim += (target - autoTrim) * rideK;
         autoLevelTrim = autoTrim;
     }
-    for (int c = 0; c < nc; ++c) plugins.processSlot (c + 1, chairOut[c], n);   // Insert c+2 = chair c+1; processed chair feeds monitor + stem
-    for (int c = 0; c < nc; ++c) juce::FloatVectorOperations::multiply (chairOut[c], bandGain.load() * autoTrim, n);   // band level (+auto trim): stems + monitor alike
+    // Chair MIDI -> instrument slots. An active instrument replaces the sampler for that
+    // chair (clear its audio; the instrument generates, the other slot effects it).
+    // No/bypassed/failed instrument = sampler fallback through the effect slots.
+    for (int c = 0; c < MaxChairs; ++c) chairMidi[(size_t) c].clear();
+    for (int i = 0; i < band.nMidiTap; ++i) {
+        const auto& e = band.midiTap[(size_t) i];
+        if (e.offset >= n) continue;
+        chairMidi[e.chair].addEvent (e.on ? juce::MidiMessage::noteOn (1, e.note, (juce::uint8) e.vel)
+                                          : juce::MidiMessage::noteOff (1, e.note, (juce::uint8) 64),
+                                     e.offset);
+    }
+    for (int c = 0; c < nc; ++c) {
+        if (plugins.chairHasInstrument (c + 1)) {
+            juce::FloatVectorOperations::clear (chairL[c], n);
+            juce::FloatVectorOperations::clear (chairR[c], n);
+        }
+        plugins.processChair (c + 1, chairL[c], chairR[c], n, chairMidi[(size_t) c]);
+    }
+    for (int c = 0; c < nc; ++c) { juce::FloatVectorOperations::multiply (chairL[c], bandGain.load() * autoTrim, n);
+                                   juce::FloatVectorOperations::multiply (chairR[c], bandGain.load() * autoTrim, n); }
     bandState = (int) band.state; bandChairs = band.numChairs();
     sessionClock += n;
 
@@ -300,10 +338,14 @@ void AudioEngine::processChunk (const float* in, const float* mic, float* const*
         if (R) juce::FloatVectorOperations::addWithMultiply (R, src, std::sin (a) * g * 1.4142f, n); };
     const float mix = juce::jlimit (-1.0f, 1.0f, inputBandMix.load());
     const float gtrMix = std::pow (10.0f, -6.0f * mix / 20.0f), bandMix = std::pow (10.0f, 6.0f * mix / 20.0f);
-    if (monitorGuitar.load()) add (fx, -0.2f, guitarGain.load() * gtrMix);
-    // the band's latest output pre-gain is already in its bus (Band applies chair gain/mute/solo)
-    buses.applyGain (1, 0, n, guitarGain.load());   // GuitarFX stem = what you hear (DI stays raw)
-    for (int c = 0; c < nc; ++c) add (chairOut[c], pans[c], bandMix);
+    auto addStereo = [&] (const float* srcL, const float* srcR, float g) {
+        if (L) juce::FloatVectorOperations::addWithMultiply (L, srcL, g, n);
+        if (R) juce::FloatVectorOperations::addWithMultiply (R, srcR, g, n); };
+    if (monitorGuitar.load()) addStereo (fxL, fxR, guitarGain.load() * gtrMix);
+    buses.applyGain (FxL, 0, n, guitarGain.load());   // GuitarFX wet stem = what you hear (DI stays raw)
+    buses.applyGain (FxR, 0, n, guitarGain.load());
+    for (int c = 0; c < nc; ++c) addStereo (chairL[c], chairR[c], bandMix);   // per-drum pan already in the chair bus
+    (void) pans;
     // ---- microphone: own bus (Mic stem), never into the analysis FIFO; monitored only on request
     float* mb = buses.getWritePointer (MicBus);
     if (mic != nullptr) {
@@ -318,7 +360,7 @@ void AudioEngine::processChunk (const float* in, const float* mic, float* const*
         int src = 0;
         if (bad (fx)) src |= 1;
         if (mic != nullptr && bad (mb)) src |= 2;
-        for (int c = 0; c < nc; ++c) if (bad (chairOut[c])) src |= 4 << c;
+        for (int c = 0; c < nc; ++c) if (bad (chairL[c]) || bad (chairR[c])) src |= 4 << c;
         if ((L && bad (L)) || (R && bad (R)) || src) {
             nanEvents.fetch_add (1); nanSource.store (nanSource.load() | src | (src == 0 ? 1 << 30 : 0));
             if (L) juce::FloatVectorOperations::clear (L, n); if (R) juce::FloatVectorOperations::clear (R, n);
@@ -342,7 +384,7 @@ void AudioEngine::processChunk (const float* in, const float* mic, float* const*
     // delay-compensated tap: every line runs every chunk so it is always full; the monitor mix above is undelayed
     for (int b = 0; b < NumBuses; ++b) { recTap.copyFrom (b, 0, buses, b, 0, n); stemDelay[(size_t) b].process (recTap.getWritePointer (b), n); }
     const float* ptrs[NumBuses]; int ns = 0;
-    for (int i = 0; i < NumFixedStems + nc; ++i) ptrs[ns++] = recTap.getReadPointer (i);
+    for (int i = 0; i < NumFixedChannels + 2 * nc; ++i) ptrs[ns++] = recTap.getReadPointer (i);
     if (recordMic.load (std::memory_order_relaxed)) ptrs[ns++] = recTap.getReadPointer (MicBus);
     recorder.write (ptrs, ns, n);
 }

@@ -3,7 +3,6 @@
 #include "UI/PluginUI.h"
 
 namespace sj {
-static juce::String insertLabel (int i) { return i == 0 ? juce::String ("Input") : "Insert " + juce::String (i + 1); }
 juce::File PluginLibrary::dir()
 { return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("Ftheband"); }
 
@@ -27,9 +26,6 @@ void PluginLibrary::changeListenerCallback (juce::ChangeBroadcaster*)
 
 void PluginLibrary::showScanner()
 {
-    // "Options..." -> "Scan for new or updated VST3 plug-ins" prompts for folders: starts with the format's
-    // default locations (e.g. C:\Program Files\Common Files\VST3, ~/.vst3, /usr/lib/vst3) and remembers
-    // user-added folders in scanner.settings.
     auto* list = new juce::PluginListComponent (chain.formatManager, chain.knownPlugins,
                                                 dir().getChildFile ("scan-crash.tmp"), props.get(), false);
     list->setSize (920, 640);
@@ -40,107 +36,112 @@ void PluginLibrary::showScanner()
 }
 
 //==============================================================================
-struct PluginSlotsPanel::EditorWindow : juce::DocumentWindow {
+struct PluginSlotRow::EditorWindow : juce::DocumentWindow {
     EditorWindow (const juce::String& title, juce::AudioProcessorEditor* ed, std::function<void()> onClose)
         : DocumentWindow (title, juce::Colours::darkgrey, closeButton), closed (std::move (onClose)) {
         setUsingNativeTitleBar (true); setContentOwned (ed, true);
-        setResizable (true, false); setResizeLimits (320, 200, 2400, 1600); centreWithSize (juce::jmax (getWidth(), 480), juce::jmax (getHeight(), 320)); setVisible (true);
+        setResizable (true, false); setResizeLimits (320, 200, 2400, 1600);
+        centreWithSize (juce::jmax (getWidth(), 480), juce::jmax (getHeight(), 320)); setVisible (true);
     }
-    ~EditorWindow() override { clearContentComponent(); }  // editor must die before the plugin instance
+    ~EditorWindow() override { clearContentComponent(); }
     void closeButtonPressed() override { if (closed) juce::MessageManager::callAsync (closed); }
     std::function<void()> closed;
 };
-
-PluginSlotsPanel::PluginSlotsPanel (PluginChain& c) : chain (c)
+namespace {
+std::array<std::unique_ptr<PluginSlotRow::EditorWindow>, PluginChain::NumSlots>& editorRegistry()
 {
-    chain.onSlotWillChange = [this] (int s) { closeEditor (s); };
-    for (int i = 0; i < PluginChain::NumSlots; ++i) {
-        auto* l = labels.add (new juce::Label ({}, insertLabel (i)));
-        auto* n = nameButtons.add (new juce::TextButton());
-        auto* e = editButtons.add (new juce::TextButton ("Edit"));
-        auto* b = bypassButtons.add (new juce::ToggleButton ("Bypass"));
-        n->onClick = [this, i] { showSlotMenu (i); };
-        e->onClick = [this, i] { openEditor (i); };
-        b->onClick = [this, i, b] { chain.setBypassed (i, b->getToggleState()); if (onChainChanged) onChainChanged(); };
-        for (juce::Component* x : { (juce::Component*) l, (juce::Component*) n, (juce::Component*) e, (juce::Component*) b }) addAndMakeVisible (x);
-    }
+    static std::array<std::unique_ptr<PluginSlotRow::EditorWindow>, PluginChain::NumSlots> editors;
+    return editors;
+}
+juce::String slotTitle (int slot)
+{
+    const int chair = slot / PluginChain::SlotsPerChair, sub = slot % PluginChain::SlotsPerChair;
+    return (chair == 0 ? juce::String ("Guitar") : "Chair " + juce::String (chair))
+         + (sub == 0 ? " A" : " B");
+}
+} // namespace
+
+void PluginSlotRow::closeEditorFor (int slot)
+{
+    if (slot >= 0 && slot < PluginChain::NumSlots) editorRegistry()[(size_t) slot].reset();
+}
+
+PluginSlotRow::PluginSlotRow (PluginChain& c, int s, const juce::String& text)
+    : chain (c), slot (s), label ({}, text)
+{
+    // One chain in the app: the row set owns the will-change hook (close editor before
+    // the instance dies). Reassigned identically by every row.
+    chain.onSlotWillChange = [] (int changed) { PluginSlotRow::closeEditorFor (changed); };
+    label.setJustificationType (juce::Justification::centred);
+    nameButton.onClick = [this] { showSlotMenu(); };
+    editButton.onClick = [this] { openEditor(); };
+    bypassButton.onClick = [this] { chain.setBypassed (slot, bypassButton.getToggleState());
+                                    if (onChainChanged) onChainChanged(); };
+    for (juce::Component* x : { (juce::Component*) &label, (juce::Component*) &nameButton,
+                                (juce::Component*) &editButton, (juce::Component*) &bypassButton })
+        addAndMakeVisible (x);
     refresh();
 }
+PluginSlotRow::~PluginSlotRow() = default;
 
-PluginSlotsPanel::~PluginSlotsPanel()
+void PluginSlotRow::refresh()
 {
-    chain.onSlotWillChange = nullptr;
-    for (int i = 0; i < PluginChain::NumSlots; ++i) closeEditor (i);
+    const auto text = chain.slotName (slot)
+        + (chain.isInstrumentSlot (slot) ? " (instrument)" : "")
+        + juce::String::fromUTF8 (" \xe2\x96\xbe");
+    if (nameButton.getButtonText() != text) nameButton.setButtonText (text);
+    editButton.setEnabled (chain.getInstance (slot) != nullptr);
+    bypassButton.setToggleState (chain.isBypassed (slot), juce::dontSendNotification);
 }
 
-void PluginSlotsPanel::setTargetNames (const juce::StringArray& names)
+void PluginSlotRow::openEditor()
 {
-    targetNames = names;
-    for (int i = 0; i < PluginChain::NumSlots; ++i) {
-        labels[i]->setText (insertLabel (i), juce::dontSendNotification);
-        labels[i]->setTooltip (i < names.size() ? names[i] : juce::String ("(no chair)"));
-    }
-}
-void PluginSlotsPanel::refresh()
-{
-    for (int i = 0; i < PluginChain::NumSlots; ++i) {
-        nameButtons[i]->setButtonText (chain.slotName (i) + juce::String::fromUTF8 (" \xe2\x96\xbe"));
-        editButtons[i]->setEnabled (chain.getInstance (i) != nullptr);
-        bypassButtons[i]->setToggleState (chain.isBypassed (i), juce::dontSendNotification);
-    }
-}
-
-void PluginSlotsPanel::openEditor (int s)
-{
-    auto* p = chain.getInstance (s);
+    auto* p = chain.getInstance (slot);
     if (p == nullptr) return;
-    if (editors[(size_t) s]) { editors[(size_t) s]->toFront (true); return; }
-    auto* ed = p->createEditorIfNeeded();
-    if (ed == nullptr) ed = new juce::GenericAudioProcessorEditor (*p);
-    editors[(size_t) s] = std::make_unique<EditorWindow> (insertLabel (s) + ": " + p->getName(), ed,
-                                                          [this, s] { closeEditor (s); });
+    auto& ed = editorRegistry()[(size_t) slot];
+    if (ed) { ed->toFront (true); return; }
+    auto* editor = p->createEditorIfNeeded();
+    if (editor == nullptr) editor = new juce::GenericAudioProcessorEditor (*p);
+    const int s = slot;
+    ed = std::make_unique<EditorWindow> (slotTitle (slot) + ": " + p->getName(), editor,
+                                         [s] { PluginSlotRow::closeEditorFor (s); });
 }
 
-void PluginSlotsPanel::closeEditor (int s) { editors[(size_t) s].reset(); }
-
-void PluginSlotsPanel::showSlotMenu (int s)
+void PluginSlotRow::showSlotMenu()
 {
     auto types = chain.knownPlugins.getTypes();
     juce::PopupMenu m, plugins;
     juce::KnownPluginList::addToMenu (plugins, types, juce::KnownPluginList::sortByManufacturer,
-                                      chain.getInstance (s) ? chain.getInstance (s)->getPluginDescription().createIdentifierString() : juce::String());
+                                      chain.getInstance (slot) ? chain.getInstance (slot)->getPluginDescription().createIdentifierString() : juce::String());
     enum { idRemove = 1000000, idEdit, idScan };
-    if (types.isEmpty()) m.addItem (idScan, "Scan for VST3 plug-ins...");
-    else m.addSubMenu ("Load plug-in", plugins);
-    m.addItem (idEdit, "Show editor", chain.getInstance (s) != nullptr);
-    m.addItem (idRemove, "Remove", chain.getInstance (s) != nullptr);
-    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (nameButtons[s]),
-        [this, s, types] (int r) {
+    if (! types.isEmpty()) m.addSubMenu ("Load plug-in", plugins);
+    m.addItem (idEdit, "Show editor", chain.getInstance (slot) != nullptr);
+    m.addItem (idRemove, "Remove", chain.getInstance (slot) != nullptr);
+    m.addSeparator();
+    m.addItem (idScan, "Scan for VST3 plug-ins...");
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&nameButton),
+        [this, types] (int r) {
             if (r == idScan) { if (onScanRequested) onScanRequested(); return; }
-            else if (r == idRemove) chain.unload (s);
-            else if (r == idEdit) { openEditor (s); return; }
+            else if (r == idRemove) chain.unload (slot);
+            else if (r == idEdit) { openEditor(); return; }
             else if (r > 0) {
                 const int idx = juce::KnownPluginList::getIndexChosenByMenu (types, r);
                 if (idx < 0) return;
                 juce::String err;
-                if (! chain.loadPlugin (s, types.getReference (idx), err))
+                if (! chain.loadPlugin (slot, types.getReference (idx), err))
                     juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Could not load plug-in", err);
-                else openEditor (s);
+                else openEditor();
             } else return;
             refresh(); if (onChainChanged) onChainChanged();
         });
 }
 
-void PluginSlotsPanel::resized()
+void PluginSlotRow::resized()
 {
     auto r = getLocalBounds();
-    const int h = juce::jmin (28, r.getHeight() / PluginChain::NumSlots);
-    for (int i = 0; i < PluginChain::NumSlots; ++i) {
-        auto row = r.removeFromTop (h).reduced (0, 2);
-        labels[i]->setBounds (row.removeFromLeft (190));
-        bypassButtons[i]->setBounds (row.removeFromRight (80));
-        editButtons[i]->setBounds (row.removeFromRight (50)); row.removeFromRight (4);
-        nameButtons[i]->setBounds (row);
-    }
+    label.setBounds (r.removeFromLeft (22));
+    bypassButton.setBounds (r.removeFromRight (72));
+    editButton.setBounds (r.removeFromRight (46)); r.removeFromRight (4);
+    nameButton.setBounds (r);
 }
 } // namespace sj

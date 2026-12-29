@@ -86,7 +86,7 @@ private:
     sj::AudioEngine engine;
     sj::PluginLibrary pluginLibrary { engine.plugins };
     std::unique_ptr<juce::XmlElement> savedSession;
-    std::vector<int> pluginSlotMap;   // saved insert slot -> current slot after chair migration (-1 = removed chair)
+    std::vector<int> pluginSlotMap;   // saved plugin slot -> current slot after chair/layout migration (-1 = removed chair)
     juce::String donateUrl;
     int focusTick = 0;
     juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
@@ -105,5 +105,5 @@ private:
     Watch splitWatch, micWatch; int64_t secs = 0; double lastCpu = -1, startMB = -1; juce::String lastDeviceSummary;
     int tickCount = 0, ppmHighSeconds = 0, lastOutBlock = 0; double lastOutRate = 0; juce::String splitStatus;
     sj::EngineStatus preview; bool usePreview = false;   // --screens: deterministic sample state
-    friend struct JamPage; friend struct BandPage; friend struct InsertsPage; friend struct AudioPage; friend struct AboutPage; friend struct SoundsPage;
+    friend struct JamPage; friend struct BandPage; friend struct AudioPage; friend struct AboutPage; friend struct SoundsPage;
 };

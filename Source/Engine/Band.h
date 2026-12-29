@@ -6,6 +6,7 @@
 #include "Engine/Sampler.h"
 #include "Engine/PolySynth.h"
 #include "Engine/Grooves.h"
+#include "Engine/GrooveLibrary.h"
 #include "Engine/MidiArrangement.h"
 #include "Music/Theory.h"
 
@@ -122,9 +123,23 @@ public:
         ride-vs-hat, and the kit's tom notes for fills. */
     std::atomic<float> ghostDensity { 0.5f }, fillFrequency { 0.5f }, velocityCurve { 1.0f }, rideAmount { 0.35f };
     std::atomic<int> tomHigh { 48 }, tomMid { 45 }, tomLow { 41 };
+    /** Groove library (GrooveLibrary.h, GMD-derived): grooveBlend 0 = authored Grooves.h only,
+        1 = library pattern only; in between crossfades hit probability / velocity / timing.
+        groovePattern: -2 = authored only, -1 = auto (style + drummer seed), >=0 = library index. */
+    std::atomic<float> grooveBlend { 0.35f };
+    std::atomic<int> groovePattern { -1 }, grooveDrummerSeed { 0 };
+    /** Stereo room-layer send for chair instruments (Sampler early-reflection layer). */
+    std::atomic<float> roomSend { 0.18f };
     int keyTonic = -1; bool keyMinor = false;
     State state = Out; ChordLabel bandChord; int tier = 0; int64_t step = 0;
     std::vector<LogEntry>* log = nullptr;    // offline only
+    /** MIDI tap for VST instrument slots: every generative/MIDI-arrangement note the chairs
+        play this process call, with sample offset within the call. Fixed-size, RT-safe;
+        AudioEngine routes chair c's events to that chair's plug-in slots. When an instrument
+        is loaded in a chair slot it replaces the sampler for that chair (fallback otherwise). */
+    struct MidiTapEvent { uint8_t chair, on, note, vel; int offset; };
+    static constexpr int MaxTapEvents = 1024;
+    std::array<MidiTapEvent, MaxTapEvents> midiTap {}; int nMidiTap = 0;
     /** Bars of player silence the band keeps grooving through (pauses, held notes) before it starts a 2-bar
         fade-out (Breakdown) and drops out. Settings: Band tab, persisted. */
     std::atomic<int> holdBars { 4 };
@@ -159,7 +174,7 @@ public:
     void prepare (double sampleRate) { sr = sampleRate; std::random_device rd; rng.seed (rd()); reset(); }
     double sampleRate() const { return sr; }
     void reset() { if (cfg) for (auto& ch : cfg->chairs) { ch->nHeld = 0; if (ch->inst) ch->inst->allNotesOff (0.3f); }
-        startReq = false; stopReq = false; playStart = 0; velScale = 1.0f; breakdownStart = 0; clock = 0; nextStepAt = 0; step = 0; state = Out; nEvents = 0; bandChord = {}; tier = 0; fillBar = -1; slowInt = fastInt = 0; lastFillBar = -100;
+        startReq = false; stopReq = false; playStart = 0; velScale = 1.0f; breakdownStart = 0; clock = 0; nextStepAt = 0; step = 0; state = Out; nEvents = 0; bandChord = {}; tier = 0; fillBar = -1; fillKind = 0; slowInt = fastInt = contInt = 0; lastFillBar = -100; lastCrashBar = -100;
         midiPlaying = false; midiInCountIn = false; midiPos = 0; midiIdx = 0; clearMidiActive(); publishMidi(); }
 
     /** Message thread: hand over a fully prepared config. Returns false if a previous swap is still pending. */
@@ -204,8 +219,21 @@ public:
         nextStepAt += juce::jlimit (-maxShift, maxShift, gain * delta);
     }
 
-    /** outs[i] = mono buffer for chair i (numOuts >= numChairs()), cleared by the caller. */
+    /** Mono compatibility wrapper (offline tools): renders stereo, folds R away. */
     void process (const FollowerState& f, float* const* outs, int numOuts, int n) {
+        float scratchR[MaxChairs][512];
+        for (int pos = 0; pos < n; pos += 512) {
+            const int len = juce::jmin (512, n - pos);
+            float* L[MaxChairs]; float* R[MaxChairs];
+            for (int c = 0; c < MaxChairs; ++c) { L[c] = c < numOuts ? outs[c] + pos : scratchR[c];
+                R[c] = scratchR[c]; juce::FloatVectorOperations::clear (R[c], len); }
+            processStereo (f, L, R, numOuts, len);
+        }
+    }
+    /** outsL/outsR[i] = stereo pair for chair i, cleared by the caller. Per-drum/per-voice
+        pan comes from the Event; the room layer lives in the instrument. */
+    void processStereo (const FollowerState& f, float* const* outsL, float* const* outsR, int numOuts, int n) {
+        nMidiTap = 0; tapBaseClock = clock;
         if (auto* p = pending.exchange (nullptr)) {
             if (cfg) for (auto& ch : cfg->chairs) if (ch->inst) ch->inst->allNotesOff (0.01f);
             BandConfig* old = cfg; cfg = p; nEvents = 0;
@@ -224,7 +252,12 @@ public:
             until = juce::jmin (until, clock + midiSamplesUntilNext());
             if (until <= clock) until = clock + 1;
             const int len = (int) (until - clock);
-            for (int c = 0; c < nc; ++c) if (auto* in = cfg->chairs[(size_t) c]->inst.get()) in->render (outs[c] + pos, len);
+            for (int c = 0; c < nc; ++c) if (auto* in = cfg->chairs[(size_t) c]->inst.get()) {
+                const float rs = roomSend.load (std::memory_order_relaxed)
+                    * (cfg->chairs[(size_t) c]->type == ChairType::Bass ? 0.25f
+                       : cfg->chairs[(size_t) c]->type == ChairType::Keys ? 0.8f : 1.0f);
+                in->setRoomSend (rs);
+                in->renderStereo (outsL[c] + pos, outsR[c] + pos, len); }
             advanceMidi (len);
             pos += len; clock += len;
         }
@@ -233,12 +266,13 @@ public:
         for (int c = 0; c < nc; ++c) {
             auto& ch = *cfg->chairs[(size_t) c];
             const float g = (ch.mute.load() || (anySolo && ! ch.solo.load())) ? 0.0f : ch.gain.load();
-            juce::FloatVectorOperations::multiply (outs[c], g, n);
+            juce::FloatVectorOperations::multiply (outsL[c], g, n);
+            juce::FloatVectorOperations::multiply (outsR[c], g, n);
         }
     }
 
 private:
-    struct Event { int64_t t; uint8_t chair, on, note, vel; };
+    struct Event { int64_t t; uint8_t chair, on, note, vel; int8_t pan; };   // pan -127..127
     static constexpr int maxEvents = 512;
     std::array<Event, maxEvents> events; int nEvents = 0;
     double sr = 48000, nextStepAt = 0; int64_t clock = 0;
@@ -247,7 +281,14 @@ private:
     // Correlated human timing: slow whole-band drift + per-instrument offsets that evolve bar to bar
     // (AR(1)), so the snare sits consistently behind / kick pushes, instead of white-noise jitter per hit.
     float driftMs = 0, kickOff = -0.8f, snareOff = 1.6f, hatOff = 0.4f, bassOff = 1.2f, compOff = 0.8f;
-    int fillBar = -1; float slowInt = 0, fastInt = 0; int64_t lastFillBar = -100;
+    int fillBar = -1, fillKind = 0; float slowInt = 0, fastInt = 0, contInt = 0; int64_t lastFillBar = -100, lastCrashBar = -100;
+    int64_t tapBaseClock = 0;
+    void tapMidi (int chair, bool on, int note, int vel, int64_t atClock) {
+        if (nMidiTap >= MaxTapEvents || chair < 0 || chair >= MaxChairs) return;
+        midiTap[(size_t) nMidiTap++] = { (uint8_t) chair, (uint8_t) on,
+            (uint8_t) juce::jlimit (0, 127, note), (uint8_t) juce::jlimit (1, 127, vel),
+            (int) juce::jmax<int64_t> (0, atClock - tapBaseClock) };
+    }
     float velScale = 1.0f; int64_t breakdownStart = 0, playStart = 0, endingStart = 0;
     std::atomic<bool> startReq { false }, stopReq { false };
 
@@ -394,13 +435,15 @@ private:
             const float g = ts.gain * (e.track < 64 ? midiVol[e.track] * midiExpr[e.track] : 1.0f);
             const int vel = juce::jlimit (1, 127, (int) std::lround (e.velocity * g));
             ++midiActive[ci][note];
-            inst->noteOn (note, vel, 0);
+            tapMidi (ci, true, note, vel, clock);
+            inst->noteOn (note, vel, 0, drumPan (note));
             if (log) log->push_back ({ clock, 3, ci * 1000 + note, vel });
         } else if (e.kind == MidiEvent::NoteOff) {
             if (drum) return;   // one-shot drums ring out
             if (e.track < 64 && midiSustain[e.track] && ! chase) { ++midiSustainHeld[ci][note]; return; }
-            if (midiActive[ci][note] > 0 && --midiActive[ci][note] > 0) return;   // overlapping same-pitch instances
+            if (midiActive[ci][note] > 0 && --midiActive[ci][note] > 0) return;
             midiActive[ci][note] = 0;
+            tapMidi (ci, false, note, 64, clock);
             inst->noteOff (note);
         }
     }
@@ -447,18 +490,41 @@ private:
         }
     }
 
-    void push (int64_t t, int chair, bool on, int note, int vel) {
+    /** Kit image (audience perspective): kick/snare centre, hat left, ride right, toms sweep
+        high-left to low-right, crashes wide, percussion spread. Harmonic notes centre. */
+    static float drumPan (int note) {
+        switch (note) {
+            case 36: case 38: case 40: return 0.0f;
+            case 42: case 44: case 46: return -0.30f;
+            case 51: case 53: case 59: return 0.32f;
+            case 49: case 55: return -0.45f;
+            case 57: case 52: return 0.45f;
+            case 48: case 50: return -0.22f;
+            case 45: case 47: return 0.05f;
+            case 41: case 43: return 0.30f;
+            case 37: case 39: return -0.15f;
+            case 54: return 0.25f; case 56: return -0.35f;
+            case 60: case 63: return -0.25f; case 61: case 64: return 0.25f;
+            case 70: return 0.35f; case 75: return -0.40f;
+            default: return 0.0f;
+        }
+    }
+    void push (int64_t t, int chair, bool on, int note, int vel) { pushPan (t, chair, on, note, vel, drumPan (note)); }
+    void pushPan (int64_t t, int chair, bool on, int note, int vel, float pan) {
         if (nEvents >= maxEvents) return;
         int i = nEvents++;
         while (i > 0 && events[(size_t) i - 1].t > t) { events[(size_t) i] = events[(size_t) i - 1]; --i; }
         if (on) vel = (int) std::lround ((float) vel * velScale);
-        events[(size_t) i] = { t, (uint8_t) chair, (uint8_t) on, (uint8_t) juce::jlimit (0, 127, note), (uint8_t) juce::jlimit (1, 127, vel) };
+        events[(size_t) i] = { t, (uint8_t) chair, (uint8_t) on, (uint8_t) juce::jlimit (0, 127, note),
+                               (uint8_t) juce::jlimit (1, 127, vel),
+                               (int8_t) juce::jlimit (-127, 127, (int) std::lround (pan * 127.0f)) };
     }
     void popFront() { for (int i = 1; i < nEvents; ++i) events[(size_t) i - 1] = events[(size_t) i]; --nEvents; }
     void fire (const Event& e) {
         if (e.chair >= cfg->chairs.size()) return;
         auto* in = cfg->chairs[e.chair]->inst.get(); if (! in) return;
-        if (e.on) in->noteOn (e.note, e.vel, 0); else in->noteOff (e.note);
+        tapMidi (e.chair, e.on != 0, e.note, e.vel, clock);
+        if (e.on) in->noteOn (e.note, e.vel, 0, (float) e.pan / 127.0f); else in->noteOff (e.note);
         if (log && e.on) log->push_back ({ clock, 3, e.chair * 1000 + e.note, e.vel });
     }
     float humanScale() const { return juce::jlimit (0.0f, 2.0f, humanize.load (std::memory_order_relaxed))
@@ -470,7 +536,14 @@ private:
     float layback() const { return juce::jlimit (-10.0f, 20.0f, laybackMs.load (std::memory_order_relaxed)); }
     int humanVel (int v, float spread = 0.08f) { std::uniform_real_distribution<float> u (1 - spread, 1 + spread); return (int) ((float) v * u (rng)); }
     void setState (State s) { if (s == state) return; state = s; if (log) log->push_back ({ clock, 1, (int) s, 0 }); }
-    struct StepCtx { int64_t s; int inBar, q; int64_t bar; double t0, L; bool chordChange, entering, inFill, ending; const Groove* g; };
+    struct StepCtx { int64_t s; int inBar, q; int64_t bar; double t0, L; bool chordChange, entering, inFill, ending; const Groove* g;
+        float cont = 0;          // continuous intensity 0..1 (moves within the bar)
+        float thin = 0;          // 0 full .. 1 thin together (low intensity / silence approaching)
+        int fillKind = 0;        // 0 none, 1 short pickup, 2 four-bar fill, 3 eight-bar big fill
+        int crashNote = 0;       // crash on this downbeat (0 = none), varied by phrase/intensity
+        bool kickHit = false, bassHit = false;   // authored hits this step (kick-bass lock)
+        bool fillSpace = false;  // inside a fill's last beat: harmonic chairs leave space
+    };
     bool pendingEnter = false, wantEnd = false;
     const int* drumChair() { static thread_local int idx; if (! cfg) return nullptr;
         for (size_t i = 0; i < cfg->chairs.size(); ++i) if (isPercussive (cfg->chairs[i]->type)) { idx = (int) i; return &idx; }
@@ -486,7 +559,8 @@ private:
             auto& ch = *cfg->chairs[i];
             if (! generativeChair (ch.type)) continue;
             if (isPercussive (ch.type)) {
-                push ((int64_t) c.t0, (int) i, true, 49, humanVel (112, 0.05f)); push ((int64_t) c.t0, (int) i, true, 36, humanVel (105, 0.05f)); continue; }
+                push ((int64_t) c.t0, (int) i, true, contInt > 0.7f ? 57 : 49, humanVel (112, 0.05f));
+                push ((int64_t) c.t0, (int) i, true, 36, humanVel (105, 0.05f)); continue; }
             if (! bandChord.valid()) continue;
             if (ch.nVoices == 0) { if (bandChord.valid()) buildVoicing (ch); else { std::copy (ch.prev, ch.prev + ch.nPrev, ch.voicing); ch.nVoices = ch.nPrev; } }
             const bool mono = ch.type == ChairType::Bass;
@@ -533,12 +607,27 @@ private:
 
         fastInt += (f.intensity - fastInt) * 0.25f;
         slowInt += (f.intensity - slowInt) * 0.02f;
+        contInt += (juce::jlimit (0.0f, 1.0f, f.intensity) - contInt) * 0.18f;
+        c.cont = contInt;
         const bool sharp = std::abs (fastInt - slowInt) > 0.15f;
         const float fillF = juce::jlimit (0.0f, 1.0f, fillFrequency.load (std::memory_order_relaxed));
-        const int fillGap = 2 + (int) std::lround ((1.0f - fillF) * 6.0f);   // fillFrequency: rare (8-bar gap) .. eager (2-bar)
-        const bool phraseEnd = fillF >= 0.65f && (c.bar % 4) == 3 && tier >= 1;   // eager drummers fill into the next phrase
-        if (state == Playing && (sharp || phraseEnd) && fillBar < c.bar && c.bar - lastFillBar >= fillGap && c.inBar <= 9) { fillBar = (int) c.bar; lastFillBar = c.bar; if (log) log->push_back ({ clock, 2, (int) c.bar, 0 }); }
-        if (c.inBar == 0) tier = f.intensity < 0.33f ? 0 : f.intensity < 0.62f ? 1 : 2;
+        // Phrase awareness: fills belong to phrase ends. Eight-bar ends get the big fill,
+        // four-bar ends a medium one; a player surge earns a short pickup. fillFrequency
+        // gates how often: rare drummers save it for eight-bar ends, eager ones fill every four.
+        const int bar4 = (int) (c.bar % 4), bar8 = (int) (c.bar % 8);
+        int wantFill = 0;
+        if (bar8 == 7 && fillF >= 0.15f) wantFill = 3;
+        else if (bar4 == 3 && fillF >= 0.40f) wantFill = 2;
+        else if (bar4 == 3 && fillF >= 0.85f) wantFill = 1;
+        if (sharp && fillF >= 0.30f && wantFill == 0) wantFill = 1;
+        const int fillGap = wantFill >= 3 ? 4 : wantFill == 2 ? 3 : 2;
+        if (state == Playing && wantFill > 0 && tier >= (wantFill >= 2 ? 1 : 0)
+            && fillBar < c.bar && c.bar - lastFillBar >= fillGap && c.inBar <= 9) {
+            fillBar = (int) c.bar; fillKind = wantFill; lastFillBar = c.bar;
+            if (log) log->push_back ({ clock, 2, (int) c.bar, wantFill });
+        }
+        // Tier may move on any beat now; velocity/density/ghost/hat ride c.cont continuously.
+        if (c.q == 0) tier = contInt < 0.33f ? 0 : contInt < 0.62f ? 1 : 2;
 
         const double beat = 4 * c.L;
         // silence is measured from the last moment the player was SOUNDING (presence gate), not the last pick attack,
@@ -549,16 +638,20 @@ private:
         const double silentFor = f.silent ? (double) (clock - lastSound) : 0.0;
         const bool recentOnset = clock - f.lastOnsetSample < (int64_t) (beat * 1.5);
         const double hold = bar * juce::jlimit (1, 16, holdBars.load (std::memory_order_relaxed));
+        // Seed the intensity trackers to the player's actual level on entry: starting
+        // them at 0 made a steady loud player read as a sharp surge for the first bars,
+        // earning off-phrase pickup fills. A real surge after entry still triggers one.
+        auto seedIntensity = [&] { fastInt = slowInt = contInt = juce::jlimit (0.0f, 1.0f, f.intensity); };
         if (state == CountIn) {
-            if (c.inBar == 0 && clock - playStart > (int64_t) (2 * c.L)) { setState (Playing); c.entering = true; velScale = 1.0f; playStart = clock; }
+            if (c.inBar == 0 && clock - playStart > (int64_t) (2 * c.L)) { setState (Playing); c.entering = true; velScale = 1.0f; playStart = clock; seedIntensity(); }
             else if (c.q == 0) { if (auto* d = drumChair()) push ((int64_t) c.t0, *d, true, c.inBar == 0 ? 37 : 42, c.inBar == 0 ? 112 : 90); }   // click: side-stick on 1, hat on 2-4
         }
-        if (pendingEnter && c.inBar == 0) { pendingEnter = false; setState (Playing); c.entering = true; velScale = 1.0f; playStart = clock; }
+        if (pendingEnter && c.inBar == 0) { pendingEnter = false; setState (Playing); c.entering = true; velScale = 1.0f; playStart = clock; seedIntensity(); }
         if (wantEnd && c.inBar == 0) { wantEnd = false; setState (Ending); endingStart = clock; c.ending = true; }
         else if (state == Ending && clock - endingStart >= (int64_t) (16 * c.L) - (int64_t) (0.5 * c.L)) {   // last chord has rung a bar: long release
             setState (Out); ringOut(); velScale = 1.0f; }
         if (state == Ending) { if (c.ending) finalHit (c); return; }
-        if (state == Out && startMode.load() == 0 && ! f.silent && ! f.countIn && f.chord.valid() && recentOnset && c.inBar == 0) { setState (Playing); c.entering = true; velScale = 1.0f; playStart = clock; }
+        if (state == Out && startMode.load() == 0 && ! f.silent && ! f.countIn && f.chord.valid() && recentOnset && c.inBar == 0) { setState (Playing); c.entering = true; velScale = 1.0f; playStart = clock; seedIntensity(); }
         else if (state == Breakdown && ! f.silent && recentOnset && c.q == 0) { setState (Playing); velScale = 1.0f; }
         else if (state == Playing && silentFor > hold && c.q == 0) { setState (Breakdown); breakdownStart = clock; }
         else if (state == Breakdown && (double) (clock - breakdownStart) >= bar * FadeBars - 0.5 * c.L && c.inBar == 0) { setState (Ending); endingStart = clock; finalHit (c); return; }
@@ -570,6 +663,32 @@ private:
             c.chordChange = true; bandChord = f.chord; keyTonic = f.keyTonic; keyMinor = f.keyMinor;
             if (log) log->push_back ({ (int64_t) c.t0, 0, bandChord.root, bandChord.type });
             for (auto& ch : cfg->chairs) buildVoicing (*ch);
+        }
+        // ---- chairs listening to each other + to the phrase (shared StepCtx state)
+        {
+            const auto& tr = c.g->tiers[juce::jlimit (0, 2, tier)];
+            c.kickHit = at (tr.kick, c.s) != '-';
+            const char bc = at (tr.bass, c.s);
+            c.bassHit = bc != '-' && bc != '_';
+            const double holdNow = 16.0 * c.L * juce::jlimit (1, 16, holdBars.load (std::memory_order_relaxed));
+            const double silentNow = f.silent ? (double) (clock - std::max ({ f.lastOnsetSample, f.lastActiveSample, playStart })) : 0.0;
+            c.thin = state == Breakdown ? 1.0f
+                   : juce::jlimit (0.0f, 1.0f, (0.45f - c.cont) * 1.4f
+                                    + (float) juce::jlimit (0.0, 0.8, silentNow / juce::jmax (1.0, holdNow) - 0.35));
+            c.fillKind = (fillBar >= 0 && c.bar == fillBar && state == Playing) ? fillKind : 0;
+            c.fillSpace = c.fillKind > 0 && c.inBar >= (c.fillKind >= 3 ? 8 : 12);
+            // Crash variation: entry, downbeat after a fill, and chord changes landing on a
+            // phrase start (or a surge) crash; ordinary chord changes do not. Splash 55 soft,
+            // crash 49, crash2 57, china 52 at eight-bar peaks. Cooldown keeps it musical.
+            const bool afterFill = fillBar == (int) c.bar - 1 && state == Playing;
+            if (c.inBar == 0 && state == Playing && c.bar - lastCrashBar >= 2) {
+                if (c.entering) c.crashNote = c.cont > 0.75f ? 57 : 49;
+                else if (afterFill) c.crashNote = fillKind >= 3 ? (c.cont > 0.7f ? 52 : 57)
+                                                : fillKind == 2 ? 49 : (c.cont > 0.45f ? 55 : 0);
+                else if (c.chordChange && bar4 == 0 && c.cont > 0.40f) c.crashNote = c.cont > 0.8f ? 57 : 49;
+                else if (c.chordChange && sharp && c.cont > 0.65f) c.crashNote = 55;
+                if (c.crashNote) lastCrashBar = c.bar;
+            }
         }
         if (state == Out || state == CountIn) return;
         const bool drumsOnly = ! bandChord.valid();   // button/space start before the first chord: drums/percussion until one is heard
@@ -598,47 +717,162 @@ private:
         const float curve = juce::jlimit (0.5f, 1.6f, velocityCurve.load (std::memory_order_relaxed));
         return juce::jlimit (1, 127, (int) std::lround (127.0f * std::pow ((float) v / 127.0f, 1.0f / curve)));
     }
+    /** Continuous-intensity velocity: same authored hit, softer/harder as the player
+        eases off / digs in, moving within the bar. */
+    int contVel (const StepCtx& c, int v) const {
+        return juce::jlimit (1, 127, (int) std::lround ((float) v * (0.62f + 0.55f * c.cont)));
+    }
+    bool roll (float p) { std::uniform_real_distribution<float> u (0.0f, 1.0f); return u (rng) < p; }
+    /** Groove-library lane decision. p = authored ? (1-blend)+blend*libP : blend*libP, so
+        blend 0 is exactly the authored groove, blend 1 the library statistics. Velocity and
+        timing offset blend toward the library values. Metal kick blend is capped (the
+        library has no metal; authored double-kick stays in charge). */
+    bool libraryHit (const StepCtx& c, int lane, bool authored, int& vel, float& offMs) {
+        const float blend = juce::jlimit (0.0f, 1.0f, grooveBlend.load (std::memory_order_relaxed));
+        if (blend <= 0.001f || groovePattern.load (std::memory_order_relaxed) == -2) return authored;
+        int count = 0; const auto* lib = grooveLibrary (count);
+        int idx = groovePattern.load (std::memory_order_relaxed);
+        if (idx < 0) idx = groovePatternForStyle (style, grooveDrummerSeed.load (std::memory_order_relaxed));
+        if (idx < 0 || idx >= count) return authored;
+        const auto& pat = lib[idx];
+        const int step32 = (int) (c.s % 32);
+        const float libP = pat.prob[lane][step32] / 255.0f;
+        float b = blend;
+        if (style == MetalStyle && lane == 0) b = juce::jmin (b, 0.25f);
+        const float p = authored ? (1.0f - b) + b * libP : b * libP;
+        if (! roll (p)) return false;
+        if (pat.vel[lane][step32] > 0)
+            vel = (int) std::lround ((float) vel * (1.0f - b) + (float) pat.vel[lane][step32] * b);
+        offMs += b * juce::jlimit (-12.0f, 12.0f, (float) pat.offMs[lane][step32] * 0.5f);
+        return true;
+    }
+    /** Flam/drag/ruff graces before a main snare hit, existing kit notes only: graces on
+        side-stick 37 at low velocity (velocity is the articulation), main stays 38, plus a
+        40 rim layer on loud accents. kind 1 flam, 2 drag, 3 ruff. */
+    void snareArticulation (const StepCtx& c, int ci, int64_t mainT, int mainVel, int kind) {
+        if (kind <= 0) return;
+        const float ms = 0.001f * (float) sr;
+        if (kind >= 3) push (mainT - (int64_t) (62 * ms), ci, true, 37, drumVel (humanVel (26, 0.2f)));
+        if (kind >= 2) push (mainT - (int64_t) (44 * ms), ci, true, 37, drumVel (humanVel (32, 0.2f)));
+        push (mainT - (int64_t) (26 * ms), ci, true, 37, drumVel (humanVel (40, 0.2f)));
+        if (mainVel >= 100 && c.cont > 0.65f)
+            push (mainT, ci, true, 40, drumVel (humanVel ((int) (mainVel * 0.55f), 0.08f)));
+    }
     void drums (const StepCtx& c, int ci) {
         const auto& tr = c.g->tiers[tierFor (*cfg->chairs[(size_t) ci])];
-        bool fillHere = false;
-        if (c.inFill) for (auto& fp : c.g->fill) if (fp.first == c.inBar && (c.inBar >= 12 || tier == 2)) {
-            const int note = fp.second == 48 ? tomHigh.load() : fp.second == 45 ? tomMid.load() : fp.second == 41 ? tomLow.load() : fp.second;
-            push (tm (c, jitterMs (2.0f)), ci, true, note, drumVel (humanVel (100 + 3 * (c.inBar - 8)))); fillHere = true; }
-        if (c.entering || (c.inBar == 0 && fillBar == (int) c.bar - 1 && state == Playing))
-            push (tm (c, jitterMs (1.0f)), ci, true, 49, drumVel (humanVel (118, 0.05f)));
+        if (c.crashNote)
+            push (tm (c, jitterMs (1.0f)), ci, true, c.crashNote,
+                  drumVel (humanVel (contVel (c, c.crashNote == 55 ? 92 : 118), 0.05f)));
         if (state == Breakdown) {
             if (c.q == 0) push (tm (c, jitterMs (3.0f)), ci, true, 42, humanVel (40));
             if (c.inBar == 0) push (tm (c, jitterMs (1.5f)), ci, true, 36, humanVel (60));
             return;
         }
-        if (c.inFill && c.inBar >= 12 && fillHere) return;
-        auto vel = [] (char ch) { return ch == 'X' ? 118 : ch == 'x' ? 92 : ch == 'g' ? 34 : 0; };
-        if (style == MetalStyle) {
-            // double kick follows the picking: the off-16th kicks (e/a) only play while the player is digging in,
-            // and every kick's velocity tracks the short-term intensity. Tight timing (small jitter), even velocities.
-            const char kc = at (tr.kick, c.s);
-            const bool off16 = (c.q == 1 || c.q == 3);
-            if (kc != '-' && ! (off16 && kc == 'x' && fastInt < 0.5f)) {
-                const int v = kc == 'X' ? 112 + (int) (12.0f * fastInt) : 78 + (int) (40.0f * juce::jlimit (0.0f, 1.0f, fastInt));
-                push (tm (c, kickOff * humanScale() + jitterVel (0.6f, v)), ci, true, 36, drumVel (humanVel (v, 0.04f)));
+        // ---- generated phrase fill. Authored groove.fill seeds variant 0; other variants
+        // rotate tom order/shape so consecutive phrase ends differ. A drag leads into the crash.
+        if (c.fillKind > 0) {
+            const int start = c.fillKind >= 3 ? 8 : c.fillKind == 2 ? 12 : 14;
+            if (c.inBar >= start) {
+                const int variant = (int) ((c.bar / 4) % 3);
+                const int toms[3] = { tomHigh.load(), tomMid.load(), tomLow.load() };
+                bool hit = false; int note = 38, v = 96;
+                if (variant == 0) {
+                    for (auto& fp : c.g->fill) if (fp.first == c.inBar && (c.fillKind >= 2 || c.inBar >= 14)) {
+                        note = fp.second == 48 ? toms[0] : fp.second == 45 ? toms[1] : fp.second == 41 ? toms[2] : fp.second;
+                        hit = true; v = 92 + 3 * (c.inBar - 8);
+                    }
+                } else if (variant == 1) {
+                    const bool dense = c.cont > 0.55f || c.fillKind >= 3;
+                    if (dense || c.q % 2 == 0) {
+                        const int idx = juce::jlimit (0, 2, (c.inBar - start) * 3 / juce::jmax (1, 16 - start));
+                        note = ((c.bar / 8) % 2 == 0) ? toms[idx] : toms[2 - idx];
+                        hit = true; v = 88 + 4 * (c.inBar - start);
+                    }
+                } else {
+                    if (c.q % 2 == 0 || c.cont > 0.7f) { note = 38; hit = true; v = 70 + 6 * (c.inBar - start); }
+                    if (c.inBar == 12 || c.inBar == 14)
+                        push (tm (c, kickOff * humanScale() + jitterVel (1.0f, 100)), ci, true, 36, drumVel (humanVel (contVel (c, 104))));
+                }
+                if (hit) {
+                    const int64_t t = tm (c, jitterMs (2.0f));
+                    if (note == 38 && c.inBar == start) snareArticulation (c, ci, t, v, c.fillKind >= 3 ? 3 : 1);
+                    push (t, ci, true, note, drumVel (humanVel (contVel (c, v))));
+                    if (c.inBar == 15 && c.fillKind >= 2)
+                        snareArticulation (c, ci, tm (c, 0) + (int64_t) c.L, 100, 2);
+                }
+                if (c.inBar >= 12) return;   // fill owns the last beat
             }
-        } else if (int v = vel (at (tr.kick, c.s))) push (tm (c, kickOff * humanScale() + jitterVel (1.5f, v)), ci, true, 36, drumVel (humanVel (v)));
-        {   // ghost density: <1 thins authored ghost snares, >1 adds extra off-16th ghosts (funk pocket)
-            const float ghost = juce::jlimit (0.0f, 1.5f, ghostDensity.load (std::memory_order_relaxed));
-            std::uniform_real_distribution<float> u (0.0f, 1.0f);
-            const int v = vel (at (tr.snare, c.s));
-            if (v > 0 && ! (v < 40 && u (rng) > ghost))
-                push (tm (c, snareOff * humanScale() + layback() + jitterVel (2.0f, v) + (v < 40 ? 4.0f : 0.0f)), ci, true, 38, drumVel (humanVel (v, v < 40 ? 0.25f : 0.06f)));
-            else if (v == 0 && ghost > 1.0f && (c.q == 1 || c.q == 3) && u (rng) < (ghost - 1.0f) * 0.6f)
-                push (tm (c, snareOff * humanScale() + layback() + 4.0f + jitterVel (2.0f, 30)), ci, true, 38, drumVel (humanVel (30, 0.25f)));
         }
-        const char h = at (tr.hat, c.s);
-        const int hv = h == 'X' ? 105 : h == 'x' ? (c.q == 0 ? 82 : 62) : h == 'o' ? 80 : h == 'O' ? 105 : 0;
-        if (hv) {   // ride-vs-hat: rideAmount moves closed-hat hits onto the ride cymbal (51)
+        auto vel = [] (char ch) { return ch == 'X' ? 118 : ch == 'x' ? 92 : ch == 'g' ? 34 : 0; };
+        // ---- kick (library lane 0; metal double-kick follows picking as before)
+        {
+            const char kc = at (tr.kick, c.s);
+            int v = vel (kc); float off = kickOff * humanScale();
+            if (style == MetalStyle) {
+                const bool off16 = (c.q == 1 || c.q == 3);
+                if (kc != '-' && ! (off16 && kc == 'x' && fastInt < 0.5f)) {
+                    v = kc == 'X' ? 112 + (int) (12.0f * fastInt) : 78 + (int) (40.0f * juce::jlimit (0.0f, 1.0f, fastInt));
+                    if (libraryHit (c, 0, true, v, off))
+                        push (tm (c, off + jitterVel (0.6f, v)), ci, true, 36, drumVel (humanVel (v, 0.04f)));
+                }
+            } else {
+                if (v <= 0) v = 96;
+                if (libraryHit (c, 0, vel (kc) > 0, v, off)) {
+                    if (c.bassHit && c.q == 0) v = juce::jmin (127, v + 6);   // kick-bass lock accent
+                    push (tm (c, off + jitterVel (1.5f, v)), ci, true, 36, drumVel (humanVel (contVel (c, v))));
+                }
+            }
+        }
+        // ---- snare + ghosts + articulations (library lane 1)
+        {
+            const float ghost = juce::jlimit (0.0f, 1.5f, ghostDensity.load (std::memory_order_relaxed))
+                              * (0.35f + 0.9f * c.cont) * (1.0f - 0.7f * c.thin);
+            int v = vel (at (tr.snare, c.s)); float off = snareOff * humanScale() + layback();
+            bool play = false;
+            if (v >= 40) play = libraryHit (c, 1, true, v, off);
+            else if (v > 0) play = roll (juce::jlimit (0.0f, 1.0f, ghost));
+            else { int lv = 34; float lo = off; play = libraryHit (c, 1, false, lv, lo) && lv < 60; v = lv; off = lo; }
+            if (play) {
+                const int64_t t = tm (c, off + jitterVel (2.0f, v) + (v < 40 ? 4.0f : 0.0f));
+                int art = 0;
+                if (v >= 90 && c.cont > 0.55f && c.inBar == 4 && (c.bar % 4) == 0) art = 1;
+                if (v >= 90 && c.cont > 0.7f && c.inBar == 12 && (c.bar % 4) == 3) art = 2;
+                snareArticulation (c, ci, t, v, art);
+                push (t, ci, true, 38, drumVel (humanVel (contVel (c, v), v < 40 ? 0.25f : 0.06f)));
+            } else if (ghost > 1.0f && (c.q == 1 || c.q == 3) && roll ((ghost - 1.0f) * 0.6f))
+                push (tm (c, snareOff * humanScale() + layback() + 4.0f + jitterVel (2.0f, 30)), ci, true, 38,
+                      drumVel (humanVel (contVel (c, 30), 0.25f)));
+        }
+        // ---- hat / ride / bell / half-open (library lanes 2 closed, 3 open, 4 ride)
+        {
+            const char h = at (tr.hat, c.s);
+            int hv = h == 'X' ? 105 : h == 'x' ? (c.q == 0 ? 82 : 62) : h == 'o' ? 80 : h == 'O' ? 105 : 0;
+            float off = hatOff * humanScale();
             const float ride = juce::jlimit (0.0f, 1.0f, rideAmount.load (std::memory_order_relaxed));
-            const bool onRide = (h == 'x' || h == 'X') && ((c.q == 0 && ride >= 0.45f) || (h == 'X' && ride >= 0.30f) || (c.q == 2 && ride >= 0.85f));
-            push (tm (c, hatOff * humanScale() + jitterVel (3.0f, hv)), ci, true,
-                  (h == 'o' || h == 'O') ? 46 : onRide ? 51 : c.g->hatNote, drumVel (humanVel (onRide ? (int) (hv * 0.9f) : hv, 0.12f)));
+            const bool authoredOpen = (h == 'o' || h == 'O');
+            const bool onRide = ! authoredOpen && hv > 0
+                && ((c.q == 0 && ride >= 0.45f) || (h == 'X' && ride >= 0.30f) || (c.q == 2 && ride >= 0.85f));
+            if (hv > 0 && (c.q == 1 || c.q == 3) && roll (c.thin * 0.75f)) hv = 0;
+            const int lane = authoredOpen ? 3 : onRide ? 4 : 2;
+            int v = hv > 0 ? hv : 70;
+            if (libraryHit (c, lane, hv > 0, v, off)) {
+                int note = authoredOpen ? 46 : onRide ? 51 : c.g->hatNote;
+                // Half-open hat: 46 at low velocity (sizzle) on offbeats as intensity rises;
+                // velocity encodes the opening. Full open stays authored/peak only.
+                if (note == c.g->hatNote && c.q == 2 && c.cont > 0.62f && roll ((c.cont - 0.55f) * 1.4f)) {
+                    note = 46; v = juce::jmin (v, 52 + (int) (30.0f * c.cont));
+                }
+                const int64_t t = tm (c, off + jitterVel (3.0f, v));
+                if (onRide && c.q == 0 && ride >= 0.7f && c.cont > 0.6f && (c.inBar == 0 || c.inBar == 8))
+                    push (t, ci, true, 53, drumVel (humanVel (contVel (c, (int) (v * 0.8f)), 0.1f)));   // ride bell layer
+                push (t, ci, true, note, drumVel (humanVel (contVel (c, onRide ? (int) (v * 0.9f) : v), 0.12f)));
+            }
+            if (! authoredOpen && ! onRide) {
+                int ov = 76; float oo = hatOff * humanScale();
+                if (libraryHit (c, 3, false, ov, oo) && c.cont > 0.45f)
+                    push (tm (c, oo + jitterVel (3.0f, ov)), ci, true, 46,
+                          drumVel (humanVel (contVel (c, juce::jmin (ov, 88)), 0.12f)));
+            }
         }
     }
     /** Percussion textures. Core (pedal-hat shaker + side-stick) always plays from the kit samples; the texture
@@ -651,10 +885,12 @@ private:
         if (state == Breakdown) return;
         const int t = tierFor (ch);
         const int v = c.q == 2 ? 52 : c.q == 0 ? 30 : 38;
-        if (t >= 1 || c.q % 2 == 0) push (tm (c, jitterMs (4.0f) + 6.0f), ci, true, 44, humanVel (v, 0.2f));
+        if ((t >= 1 || c.q % 2 == 0) && ! (c.q % 2 == 1 && roll (c.thin * 0.8f))) push (tm (c, jitterMs (4.0f) + 6.0f), ci, true, 44, humanVel (contVel (c, v), 0.2f));
         if ((c.inBar == 4 || c.inBar == 12) && t >= 1) push (tm (c, jitterMs (2.5f)), ci, true, 37, humanVel (80));
         if (t == 2 && c.inBar == 14) push (tm (c, jitterMs (2.5f)), ci, true, 41, humanVel (70));
-        auto hit = [&] (int note, int vel, float ms = 0.0f) { push (tm (c, jitterMs (3.0f) + ms), ci, true, note, humanVel (vel, 0.15f)); };
+        auto hit = [&] (int note, int vel, float ms = 0.0f) { if (c.fillSpace && c.q != 0) return;
+            if (c.q % 2 == 1 && roll (c.thin * 0.7f)) return;
+            push (tm (c, jitterMs (3.0f) + ms), ci, true, note, humanVel (contVel (c, vel), 0.15f)); };
         const int s = c.inBar;
         switch (ch.role) {
             case 1:   // Sparse shaker: real shaker on 8ths, tambourine only on the backbeat when busy
@@ -715,6 +951,12 @@ private:
         }
         char k = state == Breakdown ? (c.inBar == 0 ? 'R' : '_') : at (tr.bass, c.s);
         if (c.chordChange && (k == '_' || k == '-')) k = 'R';
+        // Listening: kick-bass lock. When the kick hits a beat the bass pattern rests/holds
+        // through, the bass answers on the root with the kick; in a fill's last beat the
+        // bass plays one root at the fill start then leaves space.
+        if (c.fillSpace) k = c.inBar == (c.fillKind >= 3 ? 8 : 12) ? 'R' : '-';
+        else if (c.kickHit && c.q == 0 && (k == '_' || k == '-') && c.cont > 0.30f && state == Playing) k = 'R';
+        else if (! c.kickHit && k == 'g' && c.thin > 0.55f) k = '-';
         auto off = [&] (float ms) { for (int i = 0; i < ch.nHeld; ++i) push (tm (c, ms), ci, false, ch.held[i], 1); ch.nHeld = 0; };
         if (k == '-') { off (lb - 8); return; }
         if (k == '_') return;
@@ -723,7 +965,7 @@ private:
         const bool metal = style == MetalStyle;   // locked to the kick: tight timing, accents follow the picking intensity
         if (metal && k != 'g' && state != Breakdown) v = (c.q == 0 ? 96 : 82) + (int) (20.0f * juce::jlimit (0.0f, 1.0f, fastInt));
         off (lb + (metal ? 0.0f : jitterMs (2)) - 3);
-        push (tm (c, lb + jitterMs (metal ? 0.6f : 2.5f)), ci, true, midi, humanVel (v, metal ? 0.04f : 0.08f));
+        pushPan (tm (c, (c.kickHit && c.q == 0 ? kickOff * humanScale() : lb) + jitterMs (metal ? 0.6f : 2.5f)), ci, true, midi, humanVel (contVel (c, v), metal ? 0.04f : 0.08f), 0.0f);
         if (k == 'g') push (tm (c, lb + 60), ci, false, midi, 1); else { ch.held[0] = midi; ch.nHeld = 1; }
     }
     std::string compPattern (int tierIdx) const { return groove (style).tiers[tierIdx].keys; }
@@ -731,20 +973,27 @@ private:
         const int ti = tierFor (ch);
         char k = state == Breakdown ? (c.inBar == 0 ? 'c' : '_') : at (compPattern (ti), c.s);
         if (c.chordChange && (k == '_' || k == '-') && state == Playing) k = 'c';
+        if (c.fillSpace && state == Playing) k = '-';
+        else if (k == 's' && roll (c.thin * 0.8f)) k = '-';
         const float lb = c.g->laidBackMs + 2.0f + compOff * humanScale() + layback() * 0.7f;
         auto off = [&] (float ms) { for (int i = 0; i < ch.nHeld; ++i) push (tm (c, ms), ci, false, ch.held[i], 1); ch.nHeld = 0; };
         if (k == '-') { off (lb - 10); return; }
-        if (k == 'C' || k == 'c') {
+        if (k == 'C' || k == 'c' || k == 's') {
+            // 's' = short stab (authored in Grooves.h; previously unhandled, so stab patterns
+            // silently held the previous chord): strike, then release ~110 ms later.
             off (lb - 4);
-            const int base = k == 'C' ? 92 : 62;
+            const int base = k == 'C' ? 92 : k == 's' ? 84 : 62;
             for (int i = 0; i < ch.nVoices; ++i) {
-                push (tm (c, lb + (float) i * 4.0f + jitterMs (1.5f)), ci, true, ch.voicing[i], humanVel (base - i * 3));
-                ch.held[ch.nHeld++] = ch.voicing[i];
+                const float pan = ch.nVoices > 1 ? -0.35f + 0.7f * (float) i / (float) (ch.nVoices - 1) : 0.0f;
+                pushPan (tm (c, lb + (float) i * (k == 's' ? 1.5f : 4.0f) + jitterMs (1.5f)), ci, true,
+                         ch.voicing[i], humanVel (contVel (c, base - i * 3)), pan);
+                if (k == 's') pushPan (tm (c, lb + 110.0f), ci, false, ch.voicing[i], 1, pan);
+                else ch.held[ch.nHeld++] = ch.voicing[i];
             }
         } else if (k >= '1' && k <= '4' && ch.nVoices > 0) {
             off (lb + 30);
             const int note = ch.voicing[(k - '1') % ch.nVoices];
-            push (tm (c, lb + jitterMs (2)), ci, true, note, humanVel (70));
+            pushPan (tm (c, lb + jitterMs (2)), ci, true, note, humanVel (contVel (c, 70)), 0.15f);
             ch.held[0] = note; ch.nHeld = 1;
         }
     }

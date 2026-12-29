@@ -5,7 +5,7 @@ project(Ftheband VERSION 0.2.0 LANGUAGES C CXX)
 # Version shown to users (About box, window title, drift.log). Comes only from this string, not from JUCE's numeric VERSION
 # (used for the Windows resource / ProductVersion). FORCE so a leftover cache from 0.1.0-beta cannot keep the old label.
 # CMake VERSION above stays numeric. CI reads this set() line and the project() VERSION.
-set(FTHEBAND_DISPLAY_VERSION "0.2.0-beta" CACHE STRING "Human-readable version string" FORCE)
+set(FTHEBAND_DISPLAY_VERSION "0.2.2-beta" CACHE STRING "Human-readable version string" FORCE)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Static C/C++ runtime (/MT) on MSVC so a fresh Windows PC needs no Visual C++ Redistributable. Must be set before any target is created.
@@ -166,9 +166,19 @@ target_link_libraries(Ftheband PRIVATE FthebandFonts
 # Headless tools: --eval, --analyze, --render-demo, --jam (same code as the GUI's CLI mode)
 juce_add_console_app(FthebandCli PRODUCT_NAME "FtheBandCli")
 juce_generate_juce_header(FthebandCli)
-target_sources(FthebandCli PRIVATE Source/Cli/CliMain.cpp Source/Cli/Cli.cpp)
+# Cli.cpp also hosts the offline tests (--stem-test etc.), which exercise the real
+# AudioEngine/PluginChain/StemRecorder, so the CLI links those TUs and the JUCE
+# modules they need (audio_devices for AudioIODeviceCallback, audio_processors
+# for VST3 hosting types). ASIO/VST2 stay off here: no device is opened headless.
+target_sources(FthebandCli PRIVATE Source/Cli/CliMain.cpp Source/Cli/Cli.cpp
+    Source/Engine/AudioEngine.cpp Source/Engine/PluginChain.cpp Source/Recording/StemRecorder.cpp)
 target_include_directories(FthebandCli PRIVATE Source)
 target_compile_definitions(FthebandCli PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_FLAC=1 JUCE_USE_MP3AUDIOFORMAT=0
+    JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=0 JUCE_PLUGINHOST_LADSPA=0 JUCE_PLUGINHOST_VST=0 JUCE_ASIO=0
     FTHEBAND_SAMPLES_DIR="${FTHEBAND_SAMPLES_DIR}")
-target_link_libraries(FthebandCli PRIVATE juce::juce_audio_formats juce::juce_audio_basics juce::juce_dsp juce::juce_events juce::juce_gui_basics
+if(WIN32)
+    target_compile_definitions(FthebandCli PRIVATE JUCE_WASAPI=1 JUCE_DIRECTSOUND=1)
+endif()
+target_link_libraries(FthebandCli PRIVATE juce::juce_audio_formats juce::juce_audio_basics juce::juce_audio_devices
+    juce::juce_audio_processors juce::juce_dsp juce::juce_events juce::juce_gui_basics
     PUBLIC juce::juce_recommended_config_flags)

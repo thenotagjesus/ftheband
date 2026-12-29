@@ -18,6 +18,25 @@ use no third-party assets. The test guitar used by `--eval` and `--render-demo` 
 
 User recordings (for example `user-takes/`) belong to the user. They are never bundled or zipped.
 
+## Groove library data (CC BY 4.0)
+
+The drum groove library in `Source/Engine/GrooveLibrary.h` is **derived from the Groove MIDI
+Dataset (GMD) v1.0.0** (MIDI-only release) by Google / Magenta, licensed **CC BY 4.0**
+(https://creativecommons.org/licenses/by/4.0/). Dataset: https://magenta.tensorflow.org/datasets/groove
+Citation: Gillick et al., "Learning to Groove with Inverse Sequence Transformations" (2019).
+What ships is a statistical summary (per-step hit probability / mean velocity / mean timing
+offset over 2-bar cycles) of 23 curated train-split performances, each named by its GMD
+`midi_filename` in the header; the original MIDI files are not redistributed. Changes made:
+quantisation to 16th steps, lane folding, velocity normalisation, style mapping to FtheBand
+styles. Full recipe: `docs/groove-library.md`. **Attribution required: keep this credit.**
+
+> Groove patterns derived from the Groove MIDI Dataset (Google / Magenta), CC BY 4.0
+> (https://creativecommons.org/licenses/by/4.0/). Summarised and remapped as described in
+> docs/groove-library.md.
+
+Third-party VST instruments/effects a user loads (e.g. Ample Guitar / Ample Bass) are the
+user's own licensed copies; none are bundled or redistributed.
+
 ## Attribution text to ship (required by CC BY 3.0)
 > Wurlitzer EP200 samples by Greg Sullivan (sullivang.net), SFZ mapping by kinwie, licensed under CC BY 3.0
 > (https://creativecommons.org/licenses/by/3.0/). Unmodified; resampled and re-pitched on playback.

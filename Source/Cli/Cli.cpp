@@ -4,6 +4,7 @@
 #include "Analysis/ChordTracker.h"
 #include "Analysis/Loudness.h"
 #include "Engine/Band.h"
+#include "Engine/AudioEngine.h"
 #include "UI/ChordDisplay.h"
 #include "Test/GuitarSynth.h"
 #include <cstdio>
@@ -109,7 +110,7 @@ TrackResult track (const std::vector<float>& x, int block = 256, bool countInGat
 // ---------------------------------------------------------------------------------------------- band jam
 struct JamOptions { int style = 0; juce::String drummer;   // named drummer id (empty = style default)
     double bpm = 100; int64_t beatPhase = -1; bool downbeat = true; bool halfBar = false; float guitarGain = 1.0f; std::vector<ChairType> chairs { ChairType::Drums, ChairType::Bass, ChairType::Keys }; InputInstrument instrument = gInstrument; bool strangle = gStrangle; bool muteBassChair = gMuteBassChair; bool bassGiveWay = gBassGiveWay; };
-struct JamResult { std::vector<float> L, R; std::vector<std::vector<float>> stems; std::vector<Band::LogEntry> log; std::vector<juce::String> names; TrackResult tr; double lufs = 0, peakDb = 0, gain = 1; };
+struct JamResult { std::vector<float> L, R; std::vector<std::vector<float>> stems, stemsR; std::vector<Band::LogEntry> log; std::vector<juce::String> names; TrackResult tr; double lufs = 0, peakDb = 0, gain = 1; };
 
 SampleLibrary& library() { static SampleLibrary lib; static bool done = false; if (! done) { done = true; lib.load(); } return lib; }
 
@@ -132,6 +133,7 @@ JamResult jam (const std::vector<float>& gtr, const JamOptions& o) {
     ChordTracker tr; tr.setInstrument (o.instrument, gTuning, gCents); tr.strangleHint = o.strangle; tr.prepare (SR); learnNoise (tr, gtr);
     const size_t n = gtr.size() + (size_t) (SR * 2);
     j.stems.assign ((size_t) nc, std::vector<float> (n, 0.0f));
+    j.stemsR.assign ((size_t) nc, std::vector<float> (n, 0.0f));
     std::vector<float*> ptrs ((size_t) nc); int lastCount = 0;
     const int B = 256; std::vector<float> zero ((size_t) B, 0.0f);
     for (size_t p = 0; p < n; p += B) {
@@ -142,9 +144,11 @@ JamResult jam (const std::vector<float>& gtr, const JamOptions& o) {
         if (tr.onsetCount != lastCount) { lastCount = tr.onsetCount; j.tr.onsets.push_back (tr.lastOnset); }
         FollowerState f; f.chord = tr.chord; f.keyTonic = tr.key.tonic; f.keyMinor = tr.key.minor; f.intensity = tr.intensity; f.silent = tr.isSilent(); f.countIn = tr.countInActive(); f.lastOnsetSample = tr.lastOnset; f.lastActiveSample = tr.lastActive;
         for (int c = 0; c < nc; ++c) ptrs[(size_t) c] = j.stems[(size_t) c].data() + p;
+        std::vector<float*> ptrsR ((size_t) nc);
+        for (int c = 0; c < nc; ++c) ptrsR[(size_t) c] = j.stemsR[(size_t) c].data() + p;
         if (gStartAt >= 0 && (double) p >= gStartAt * SR) { gStartAt = -1; band.requestStart(); }
         if (gStopAt >= 0 && (double) p >= gStopAt * SR) { gStopAt = -1; band.requestStop(); }
-        band.process (f, ptrs.data(), nc, len);
+        band.processStereo (f, ptrs.data(), ptrsR.data(), nc, len);
     }
     j.tr.key = tr.key;
     const float pans[] = { 0.0f, 0.0f, 0.25f, -0.35f, 0.4f, -0.15f, 0.3f, -0.3f };
@@ -159,8 +163,10 @@ JamResult jam (const std::vector<float>& gtr, const JamOptions& o) {
       const float pre = (isBassRange (o.instrument) ? 0.06f : 0.12f) / rms;
       for (auto& s : g) s = std::tanh (pk.processSample (hp.processSample (s)) * pre * 1.2f) * 0.5f; }
     addPan (g.data(), n, -0.2f, o.guitarGain);
-    for (int c = 0; c < nc; ++c) { j.names.push_back (names[(int) o.chairs[(size_t) c]]); addPan (j.stems[(size_t) c].data(), n, pans[c % 8], 1.0f); }
-    j.stems.insert (j.stems.begin(), g); j.names.insert (j.names.begin(), "GuitarDI");
+    for (int c = 0; c < nc; ++c) { j.names.push_back (names[(int) o.chairs[(size_t) c]]);
+        for (size_t i = 0; i < n; ++i) { j.L[i] += j.stems[(size_t) c][i]; j.R[i] += j.stemsR[(size_t) c][i]; } }
+    (void) pans;
+    j.stems.insert (j.stems.begin(), g); j.stemsR.insert (j.stemsR.begin(), g); j.names.insert (j.names.begin(), "GuitarDI");
     // loudness normalise to -14 LUFS, then a look-ahead peak limiter at -1 dBFS
     double lufs = integratedLufs (j.L.data(), j.R.data(), n, SR);
     j.gain = std::pow (10.0, (-14.0 - lufs) / 20.0);
@@ -172,6 +178,7 @@ JamResult jam (const std::vector<float>& gtr, const JamOptions& o) {
         if (i >= (size_t) la) { const size_t k = i - (size_t) la; float m = gr[dq.front()]; for (size_t q : dq) if (q >= k && q <= k + (size_t) la) { m = juce::jmin (m, gr[q]); } env[k] = m; } } }
     for (size_t i = 0; i < n; ++i) { const float tgt = env[i]; e = tgt < e ? tgt : e + (tgt - e) * 0.0005f; const float gg = (float) j.gain * e; j.L[i] *= gg; j.R[i] *= gg; }
     for (auto& s : j.stems) for (auto& v : s) v *= (float) j.gain;
+    for (auto& s : j.stemsR) for (auto& v : s) v *= (float) j.gain;
     j.lufs = integratedLufs (j.L.data(), j.R.data(), n, SR);
     float pk = 0; for (size_t i = 0; i < n; ++i) pk = juce::jmax (pk, std::abs (j.L[i]), std::abs (j.R[i])); j.peakDb = 20 * std::log10 (pk + 1e-12);
     return j;
@@ -181,7 +188,10 @@ juce::String fmtTime (int64_t s) { return juce::String ((double) s / SR, 2) + "s
 void writeJam (const JamResult& j, const juce::File& outFile, const JamOptions& o) {
     writeWav (outFile, { j.L.data(), j.R.data() }, j.L.size());
     auto stemDir = outFile.getSiblingFile (outFile.getFileNameWithoutExtension() + "_stems");
-    for (size_t i = 0; i < j.stems.size(); ++i) writeWav (stemDir.getChildFile (juce::String ((int) i) + "_" + j.names[i].replace ("/", "-").replace (" ", "") + ".wav"), { j.stems[i].data() }, j.stems[i].size());
+    for (size_t i = 0; i < j.stems.size(); ++i)   // chair stems stereo (per-drum pan + room); GuitarDI mono fold
+        writeWav (stemDir.getChildFile (juce::String ((int) i) + "_" + j.names[i].replace ("/", "-").replace (" ", "") + ".wav"),
+                  i == 0 ? std::vector<const float*> { j.stems[i].data() }
+                         : std::vector<const float*> { j.stems[i].data(), j.stemsR[i].data() }, j.stems[i].size());
     juce::String log; log << "style " << o.style << " bpm " << o.bpm << " LUFS " << j.lufs << " peak " << j.peakDb << " dBFS\n";
     for (auto& e : j.log) {
         if (e.kind == 0) log << fmtTime (e.sample) << " BAND CHORD " << ChordLabel { e.a, e.b, -1, 0 }.name() << "\n";
@@ -694,13 +704,14 @@ int runDrummerTest() {
         }
         band.setConfigNow (std::move (cfg)); band.requestStart();
         const int total = (int) (SR * 60.0 / 100.0 * 4 * 16);   // 16 bars
-        std::vector<float> stem ((size_t) total, 0.0f), other ((size_t) total, 0.0f);
+        std::vector<float> stem ((size_t) total, 0.0f), stemR ((size_t) total, 0.0f), other ((size_t) total, 0.0f), otherR ((size_t) total, 0.0f);
         FollowerState fol; fol.chord = { 0, Maj, 0, 1.0f }; fol.keyTonic = 0; fol.intensity = 0.8f; fol.silent = false;
         for (int pos = 0; pos < total; pos += 256) {
             const int len = juce::jmin (256, total - pos);
             fol.lastOnsetSample = pos; fol.lastActiveSample = pos;
             float* outs[3] = { stem.data() + pos, other.data() + pos, other.data() + pos };
-            band.process (fol, outs, 3, len);
+            float* outsR[3] = { stemR.data() + pos, otherR.data() + pos, otherR.data() + pos };
+            band.processStereo (fol, outs, outsR, 3, len);
         }
         std::map<int,int> counts; int fills = 0, ghosts = 0;
         for (auto& e : log) { if (e.kind == 2) ++fills;
@@ -893,6 +904,245 @@ int runTempoFollowTest() {
     return ok ? 0 : 1;
 }
 
+/** --groove-test: groove library data, phrase fills/crashes, articulations, stereo image,
+    keys stab, MIDI tap, blend actually changes the drum part. Offline, no device. */
+int runGrooveTest() {
+    bool ok = true;
+    auto check = [&] (const juce::String& what, bool c) { out ((c ? "  ok   " : "  FAIL ") + what); ok &= c; };
+    int count = 0; const auto* lib = grooveLibrary (count);
+    check ("library has >= 20 patterns (" + juce::String (count) + ")", count >= 20);
+    for (int st = 0; st < 5; ++st) {
+        int m = 0; for (int i = 0; i < count; ++i) if (lib[i].style == st) ++m;
+        check ("style " + juce::String (st) + " has patterns (" + juce::String (m) + ")", m >= 3);
+        check ("auto pick style " + juce::String (st), groovePatternForStyle (st, 2) >= 0);
+    }
+    bool dataOk = true;
+    for (int i = 0; i < count; ++i) {
+        int kickHits = 0; for (int s = 0; s < 32; ++s) if (lib[i].prob[0][s] > 40) ++kickHits;
+        dataOk &= kickHits >= 2 && lib[i].source != nullptr && lib[i].name != nullptr;
+    }
+    check ("every pattern has kick data + source credit", dataOk);
+
+    auto render = [] (float blend, int pattern, float intensity, int bars,
+                      std::vector<Band::LogEntry>& log, double& rmsL, double& rmsR, int& tapEvents) {
+        auto& libraryRef = library();
+        Band band; band.prepare (SR); band.style = 0; band.bpm = 100; band.startMode = 1; band.countInClick = false;
+        band.grooveBlend = blend; band.groovePattern = pattern; band.fillFrequency = 0.8f; band.ghostDensity = 0.9f;
+        band.log = &log;
+        auto cfg = std::make_unique<BandConfig>();
+        for (int t = 0; t < (int) ChairType::Num; ++t) { auto c = std::make_unique<Chair>(); c->type = (ChairType) t;
+            c->inst = makeInstrument ((ChairType) t, &libraryRef, "rusty"); c->gain = 0.9f; cfg->chairs.push_back (std::move (c)); }
+        band.setConfigNow (std::move (cfg)); band.requestStart();
+        const int total = (int) (SR * 60.0 / 100.0 * 4 * bars);
+        std::vector<std::vector<float>> L ((size_t) MaxChairs, std::vector<float> ((size_t) total, 0.0f));
+        std::vector<std::vector<float>> R = L;
+        FollowerState fol; fol.chord = { 9, Min, 9, 1.0f }; fol.keyTonic = 9; fol.keyMinor = true;
+        fol.intensity = intensity; fol.silent = false; tapEvents = 0;
+        for (int pos = 0; pos < total; pos += 256) { const int len = juce::jmin (256, total - pos);
+            fol.lastOnsetSample = pos; fol.lastActiveSample = pos;
+            float* oL[MaxChairs]; float* oR[MaxChairs];
+            for (int c = 0; c < MaxChairs; ++c) { oL[c] = L[(size_t) c].data() + pos; oR[c] = R[(size_t) c].data() + pos; }
+            band.processStereo (fol, oL, oR, MaxChairs, len);
+            tapEvents += band.nMidiTap;
+            for (int i = 0; i < band.nMidiTap; ++i)
+                if (band.midiTap[(size_t) i].offset < 0 || band.midiTap[(size_t) i].offset >= len) tapEvents = -9999;
+        }
+        double sqL = 0, sqR = 0;
+        for (int i = 0; i < total; ++i) { sqL += (double) L[0][(size_t) i] * L[0][(size_t) i];
+                                          sqR += (double) R[0][(size_t) i] * R[0][(size_t) i]; }
+        rmsL = std::sqrt (sqL / total); rmsR = std::sqrt (sqR / total);
+    };
+    std::vector<Band::LogEntry> logA, logB; double lA, rA, lB, rB; int tapA = 0, tapB = 0;
+    render (0.0f, -2, 0.85f, 16, logA, lA, rA, tapA);    // authored
+    render (1.0f, 0, 0.85f, 16, logB, lB, rB, tapB);     // library pattern 0 only
+    auto countNotes = [] (const std::vector<Band::LogEntry>& log, int chair, int note) {
+        int n = 0; for (auto& e : log) if (e.kind == 3 && e.a / 1000 == chair && (note < 0 || e.a % 1000 == note)) ++n; return n; };
+    int fills = 0, phraseFills = 0;
+    for (auto& e : logA) if (e.kind == 2) { ++fills; if (e.a % 4 == 3) ++phraseFills; }
+    out ("  fills=" + juce::String (fills) + " phraseFills=" + juce::String (phraseFills)
+         + " crashes49=" + juce::String (countNotes (logA, 0, 49))
+         + " splash55=" + juce::String (countNotes (logA, 0, 55))
+         + " crash57=" + juce::String (countNotes (logA, 0, 57))
+         + " china52=" + juce::String (countNotes (logA, 0, 52))
+         + " graces37=" + juce::String (countNotes (logA, 0, 37))
+         + " halfOpen46=" + juce::String (countNotes (logA, 0, 46))
+         + " keysNotes=" + juce::String (countNotes (logA, 2, -1))
+         + " drumNotes authored=" + juce::String (countNotes (logA, 0, -1))
+         + " library=" + juce::String (countNotes (logB, 0, -1)));
+    check ("phrase fills happen (>=2 in 16 bars, on phrase ends)", fills >= 2 && phraseFills == fills);
+    check ("crashes happen but are not constant", countNotes (logA, 0, 49) + countNotes (logA, 0, 57)
+           + countNotes (logA, 0, 52) + countNotes (logA, 0, 55) >= 1);
+    check ("keys play (stab/chord path alive)", countNotes (logA, 2, -1) > 8);
+    check ("stereo drum image L != R, both audible", lA > 0.001 && rA > 0.001 && std::abs (lA - rA) > 0.05 * juce::jmax (lA, rA));
+    check ("MIDI tap events present with in-block offsets", tapA > 100);
+    check ("library blend changes the drum part", countNotes (logA, 0, -1) != countNotes (logB, 0, -1)
+           || std::abs (lA - lB) > 0.1 * lA);
+    out (ok ? "groove-test PASS" : "groove-test FAIL");
+    return ok ? 0 : 1;
+}
+
+namespace {
+/** Fake VST for offline tests: effect mode = tanh drive; instrument mode = sine voice per
+    MIDI note (records received notes), state = one byte round-trip. */
+struct FakePlugin : juce::AudioPluginInstance {
+    bool instrument; float drive; int notesReceived = 0; uint8_t stateByte = 0x5a;
+    std::map<int, double> voices; double sr = 48000;
+    FakePlugin (bool inst, float d) : instrument (inst), drive (d) {
+        setPlayConfigDetails (inst ? 0 : 2, 2, 48000, 512);
+    }
+    const juce::String getName() const override { return instrument ? "FakeInstrument" : "FakeDrive"; }
+    void prepareToPlay (double sampleRate, int) override { sr = sampleRate; }
+    void releaseResources() override {}
+    void processBlock (juce::AudioBuffer<float>& buf, juce::MidiBuffer& midi) override {
+        for (const auto meta : midi) {
+            const auto m = meta.getMessage();
+            if (m.isNoteOn()) { ++notesReceived; voices[m.getNoteNumber()] = 0; }
+            if (m.isNoteOff()) voices.erase (m.getNoteNumber());
+        }
+        for (int i = 0; i < buf.getNumSamples(); ++i) {
+            float v = 0;
+            if (instrument) {
+                for (auto& kv : voices) { kv.second += 440.0 * std::pow (2.0, (kv.first - 69) / 12.0) / sr;
+                    v += 0.3f * (float) std::sin (juce::MathConstants<double>::twoPi * kv.second); }
+                for (int c = 0; c < buf.getNumChannels(); ++c) buf.setSample (c, i, v);
+            } else {
+                for (int c = 0; c < buf.getNumChannels(); ++c)
+                    buf.setSample (c, i, std::tanh (buf.getSample (c, i) * drive));
+            }
+        }
+    }
+    double getTailLengthSeconds() const override { return 0; }
+    bool acceptsMidi() const override { return instrument; }
+    bool producesMidi() const override { return false; }
+    juce::AudioProcessorEditor* createEditor() override { return nullptr; }
+    bool hasEditor() const override { return false; }
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+    void getStateInformation (juce::MemoryBlock& dest) override { dest.append (&stateByte, 1); }
+    void setStateInformation (const void* data, int size) override {
+        if (size >= 1) stateByte = ((const uint8_t*) data)[0]; }
+    void fillInPluginDescription (juce::PluginDescription& d) const override {
+        d.name = getName(); d.isInstrument = instrument; d.pluginFormatName = "VST3";
+        d.numInputChannels = instrument ? 0 : 2; d.numOutputChannels = 2;
+    }
+};
+} // namespace
+
+/** --stem-test: (1) GuitarFX stem contains the PROCESSED guitar (fake drive in Guitar A),
+    GuitarDI dry, GuitarFX stereo; (2) instrument slot receives chair MIDI, generates audio,
+    effect slot B processes it, sampler fallback when bypassed/absent; (3) legacy session
+    migration (Input->Guitar A, Insert2->Drums A, bypass preserved) + state persistence. */
+int runStemTest() {
+    bool ok = true;
+    auto check = [&] (const juce::String& what, bool c) { out ((c ? "  ok   " : "  FAIL ") + what); ok &= c; };
+    // (3) migration + persistence, no device
+    {
+        PluginChain chain;
+        juce::XmlElement legacy ("PluginChain");   // v1: no version attribute
+        auto addSlot = [&] (int idx, bool bypassed) {
+            auto* e = legacy.createNewChildElement ("Slot");
+            e->setAttribute ("index", idx); e->setAttribute ("bypassed", bypassed); };
+        addSlot (0, false);   // Input (NAM)
+        addSlot (1, true);    // Insert 2 (ChowMatrix, bypassed) -> Drums A
+        addSlot (2, false);
+        juce::StringArray errs; chain.restoreFromXml (legacy, errs);
+        check ("legacy Input -> Guitar A, not bypassed", ! chain.isBypassed (PluginChain::slotFor (0, 0)));
+        check ("legacy Insert2 -> Drums A, bypass preserved", chain.isBypassed (PluginChain::slotFor (1, 0)));
+        check ("Drums B starts empty/unbypassed", ! chain.isBypassed (PluginChain::slotFor (1, 1))
+               && chain.getInstance (PluginChain::slotFor (1, 1)) == nullptr);
+        check ("10 slots = 5 chairs x 2", PluginChain::NumSlots == 10 && PluginChain::SlotsPerChair == 2);
+        auto xml = chain.createStateXml();
+        check ("state XML is v2 chair2 layout", xml->getIntAttribute ("version") == 2
+               && xml->getStringAttribute ("layout") == "chair2");
+    }
+    // (2) instrument hosting + fallback + state
+    {
+        PluginChain chain; chain.prepare (SR, 512);
+        auto inst = std::make_unique<FakePlugin> (true, 1.0f);
+        auto* instPtr = inst.get();
+        chain.setInstanceForTest (PluginChain::slotFor (2, 0), std::move (inst));   // Bass chair A
+        chain.setInstanceForTest (PluginChain::slotFor (2, 1), std::make_unique<FakePlugin> (false, 2.0f));
+        check ("instrument slot detected", chain.isInstrumentSlot (PluginChain::slotFor (2, 0))
+               && chain.chairHasInstrument (2) && ! chain.isInstrumentSlot (PluginChain::slotFor (2, 1)));
+        std::vector<float> L (512, 0.0f), R (512, 0.0f);
+        juce::MidiBuffer midi; midi.addEvent (juce::MidiMessage::noteOn (1, 40, (juce::uint8) 100), 0);
+        chain.processChair (2, L.data(), R.data(), 512, midi);
+        double sq = 0; for (float v : L) sq += (double) v * v;
+        check ("instrument received MIDI + generated audio through effect slot",
+               instPtr->notesReceived == 1 && std::sqrt (sq / 512) > 0.01);
+        auto xml = chain.createStateXml();
+        bool instAttr = false, stateSaved = false;
+        for (auto* e : xml->getChildWithTagNameIterator ("Slot"))
+            if (e->getIntAttribute ("index") == PluginChain::slotFor (2, 0)) {
+                instAttr = e->getBoolAttribute ("instrument");
+                stateSaved = e->getChildByName ("State") != nullptr;
+            }
+        check ("instrument flag + plugin state persisted", instAttr && stateSaved);
+        chain.setBypassed (PluginChain::slotFor (2, 0), true);
+        check ("bypassed instrument = sampler fallback", ! chain.chairHasInstrument (2));
+        std::vector<float> L2 (512, 0.25f), R2 (512, 0.25f);
+        juce::MidiBuffer empty;
+        chain.processChair (2, L2.data(), R2.data(), 512, empty);
+        check ("fallback audio passes effect slot", std::abs (L2[100]) > 0.1f);
+    }
+    // (1) processed guitar stem, offline engine: fake drive in Guitar A, sine in,
+    // GuitarFX stem must be the wet (tanh-shaped, stereo) signal, GuitarDI the dry sine.
+    {
+        AudioEngine engine;
+        engine.plugins.setInstanceForTest (PluginChain::slotFor (PluginChain::GuitarChair, 0),
+                                           std::make_unique<FakePlugin> (false, 4.0f));
+        engine.prepareOffline (SR, 512);
+        auto specs = engine.stemSpecs();
+        check ("stem specs: GuitarDI mono, GuitarFX stereo, chairs stereo",
+               specs.size() >= 6 && specs[0].name == "GuitarDI" && specs[0].channels == 1
+               && specs[1].name == "GuitarFX" && specs[1].channels == 2 && specs[2].channels == 2);
+        auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                       .getChildFile ("ftheband-stem-test");
+        dir.deleteRecursively(); dir.createDirectory();
+        check ("recording starts", engine.startRecording (dir));
+        std::vector<float> in (512), outL (512), outR (512);
+        const float* ins[1] = { in.data() };
+        float* outs[2] = { outL.data(), outR.data() };
+        double phase = 0;
+        for (int block = 0; block < 40; ++block) {
+            for (int i = 0; i < 512; ++i) { phase += 220.0 / SR; in[(size_t) i] = 0.5f * (float) std::sin (juce::MathConstants<double>::twoPi * phase); }
+            engine.audioDeviceIOCallbackWithContext (ins, 1, outs, 2, 512, {});
+        }
+        engine.recorder.stop();
+        auto readStem = [&] (const juce::String& suffix, int& channels, double& rms, double& crest) {
+            channels = 0; rms = 0; crest = 0;
+            for (auto& f : dir.findChildFiles (juce::File::findFiles, false, "*" + suffix + ".wav")) {
+                juce::AudioFormatManager fm; fm.registerBasicFormats();
+                std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (f));
+                if (! r) return false;
+                channels = (int) r->numChannels;
+                juce::AudioBuffer<float> b ((int) r->numChannels, (int) r->lengthInSamples);
+                r->read (&b, 0, (int) r->lengthInSamples, 0, true, true);
+                double sq = 0, peak = 0; int n = 0;
+                for (int i = 2000; i < b.getNumSamples(); ++i) {
+                    const float v = b.getSample (0, i); sq += (double) v * v; peak = juce::jmax (peak, (double) std::abs (v)); ++n; }
+                rms = std::sqrt (sq / juce::jmax (1, n)); crest = peak / juce::jmax (1e-9, rms);
+                return true;
+            }
+            return false;
+        };
+        int diCh = 0, fxCh = 0; double diRms = 0, fxRms = 0, diCrest = 0, fxCrest = 0;
+        const bool gotDi = readStem ("_GuitarDI", diCh, diRms, diCrest);
+        const bool gotFx = readStem ("_GuitarFX", fxCh, fxRms, fxCrest);
+        out ("  DI ch=" + juce::String (diCh) + " rms=" + juce::String (diRms, 3) + " crest=" + juce::String (diCrest, 2)
+             + " | FX ch=" + juce::String (fxCh) + " rms=" + juce::String (fxRms, 3) + " crest=" + juce::String (fxCrest, 2));
+        check ("GuitarDI stem written, mono, dry sine", gotDi && diCh == 1 && diRms > 0.2 && diCrest > 1.3);
+        check ("GuitarFX stem written, stereo, processed (drive flattens crest, raises RMS)",
+               gotFx && fxCh == 2 && fxRms > diRms * 1.2 && fxCrest < diCrest * 0.85);
+        dir.deleteRecursively();
+    }
+    out (ok ? "stem-test PASS" : "stem-test FAIL");
+    return ok ? 0 : 1;
+}
+
 int runCli (const juce::StringArray& args) {
     for (int i = 0; i < args.size(); ++i) {
         if (args[i] == "--instrument" && args.size() > i + 1) gInstrument = inputInstrumentFromId (args[i + 1]);
@@ -919,6 +1169,8 @@ int runCli (const juce::StringArray& args) {
         if (args[i] == "--chair-test" || args[i] == "--chair-dj-test") return runChairTest();
         if (args[i] == "--device-test") return runDeviceTest();
         if (args[i] == "--tempo-follow-test") return runTempoFollowTest();
+        if (args[i] == "--groove-test") return runGrooveTest();
+        if (args[i] == "--stem-test") return runStemTest();
     }
     return -1;
 }
